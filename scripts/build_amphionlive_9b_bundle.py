@@ -197,9 +197,10 @@ def build_bundle(
         "talker_bridge_text_scale": 0.0,
         "decode_preset": {
             "yield_readout": "real",
-            "yield_threshold": 0.03,
+            "yield_threshold": 0.005,
             "yield_window": 3,
             "min_user_speech_frames": 3,
+            "yield_speech_grace_frames": 3,
             "start_pad_bias": -1.5,
             "bias_window": [10, 38],
         },

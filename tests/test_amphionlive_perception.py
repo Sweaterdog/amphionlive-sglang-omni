@@ -372,6 +372,60 @@ def test_parse_insert_payload_contract() -> None:
 def test_decode_preset_defaults_to_real_yield_readout() -> None:
     assert DecodePresetSpec().yield_readout == "real"
     assert DECODE_PRESET_V4_1.yield_readout == "real"
+    assert DecodePresetSpec().yield_threshold == pytest.approx(0.005)
+    assert DECODE_PRESET_V4_1.yield_threshold == pytest.approx(0.005)
+
+
+def test_prompt_tool_schema_parity_and_memory_disabled(tmp_path: Path) -> None:
+    contract_sha = write_synthetic_contract(tmp_path / "frontend_contract.json")
+    write_synthetic_manifest(
+        tmp_path,
+        model_type="qwen3_5_text",
+        hidden_size=4096,
+        vocab_size=248320,
+        contract_sha=contract_sha,
+    )
+    spec = AmphionLiveSpec.from_model_dir(tmp_path)
+    tokenizer = FakeChatTokenizer()
+    layout = SessionPromptLayout.from_spec(tokenizer, spec, memory_tool=False)
+
+    assert layout.memory_disabled is True
+    assert layout.default_training_memory is True
+    tools = {entry["function"]["name"]: entry["function"] for entry in layout.frontend_tools}
+    assert set(tools.keys()) == {"delegate", "memory"}
+    # Full trained delegate schema preserved (for_context=False), not overridden.
+    assert tools["delegate"]["description"] == "Delegate task"
+    assert tools["delegate"]["parameters"]["required"] == ["text", "kind"]
+
+    # Saved memories stripped when memory_disabled is True.
+    delegation_text = layout.system_text(
+        "delegation", memories=["Should be stripped"], language="en"
+    )
+    assert "Should be stripped" not in delegation_text
+    assert "[paste #n]" in delegation_text
+    zh_delegation_text = layout.system_text(
+        "delegation", memories=["Should be stripped"], language="zh"
+    )
+    assert "[paste #n]" in zh_delegation_text
+
+    # QA mode keeps QA prompt and does not leak delegation prompt or memories.
+    qa_text = layout.system_text("qa", memories=["Should be stripped"], language="en")
+    assert qa_text == "You are a helpful voice assistant."
+    assert "delegate" not in qa_text
+
+    # Explicit opt-in enables memories.
+    mem_layout = SessionPromptLayout.from_spec(tokenizer, spec, memory_tool=True)
+    assert mem_layout.memory_disabled is False
+    assert "Keep me" in mem_layout.system_text("delegation", memories=["Keep me"])
+
+    # Bundle builder script emits V4.3 yield defaults.
+    bundle_script = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "build_amphionlive_9b_bundle.py"
+    ).read_text(encoding="utf-8")
+    assert '"yield_threshold": 0.005' in bundle_script
+    assert '"yield_speech_grace_frames": 3' in bundle_script
 
 
 def test_empty_eos_drains_buffered_ready_frame_on_cpu() -> None:

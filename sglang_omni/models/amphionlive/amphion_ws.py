@@ -662,6 +662,7 @@ class AmphionLiveWebSocketAdapter:
                     "voice": ready_voice,
                     "model": Path(self.pipeline_config.model_path).name,
                     "idle_pause": start_message.idle_pause,
+                    "memory_enabled": False,
                     "interruption": "model_yield",
                     "decode": dict(start_message.decode),
                 },

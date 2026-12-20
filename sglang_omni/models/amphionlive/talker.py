@@ -134,6 +134,18 @@ def waveform_to_pcm16_bytes(
     return (clipped * PCM16_OUTPUT_SCALE).astype("<i2").tobytes()
 
 
+def repeat_forms(text: str) -> tuple[str, ...]:
+    """Complete utterances eligible for an exact repeat suppression match."""
+    normalized = text.strip()
+    for phrase, equivalent in (
+        ("，没法查", "，查不了"),
+        ("，查不了", "，没法查"),
+    ):
+        if normalized.count(phrase) == 1:
+            return normalized, normalized.replace(phrase, equivalent)
+    return (normalized,)
+
+
 @dataclass(kw_only=True)
 class TalkerFrameInput:
     """Per-frame payload arriving from Stage 1 Thinker."""
@@ -143,6 +155,7 @@ class TalkerFrameInput:
     reply_id: int | None = None
     reply_started: bool = False
     reply_forced: bool = False
+    user_turn: int | None = None
     speech_delay_frames: int = DEFAULT_SPEECH_DELAY_FRAMES
     reply_token_id: int | None = None
     reply_text_delta: str = ""
@@ -318,6 +331,8 @@ class DotsReplyTurn:
     is_token_cache_dirty: bool = True
     needs_reply_gap: bool = False
     used_eager_dit: bool = False
+    user_turn: int | None = None
+    mute_repeat: bool | None = None
 
 
 @dataclass(kw_only=True)
@@ -326,6 +341,7 @@ class QueuedReplyText:
     next_patch_frame: int
     text: str = ""
     text_finished: bool = False
+    user_turn: int | None = None
 
 
 @dataclass(kw_only=True)
@@ -334,6 +350,8 @@ class DotsSessionState:
     speaker_conditioning: torch.Tensor
     active_turn: DotsReplyTurn | None = None
     waiting_replies: list[QueuedReplyText] = field(default_factory=list)
+    last_spoken_turn: int | None = None
+    last_spoken_forms: tuple[str, ...] = ()
 
 
 @dataclass(kw_only=True)
@@ -624,6 +642,7 @@ class NativeDotsTalkerBackend:
         speaker_conditioning: torch.Tensor,
         *,
         needs_reply_gap: bool = False,
+        user_turn: int | None = None,
     ) -> DotsReplyTurn:
         llm_row = self.batched_llm.alloc_row()
         unit_length = 1 + self.config.patch_size
@@ -652,6 +671,7 @@ class NativeDotsTalkerBackend:
             next_patch_frame=next_patch_frame,
             max_patches=self.max_patches,
             needs_reply_gap=needs_reply_gap,
+            user_turn=user_turn,
         )
 
     def release_turn(self, turn: DotsReplyTurn | None) -> None:
@@ -777,6 +797,7 @@ class NativeDotsTalkerBackend:
             next_patch_frame=next_frame,
             speaker_conditioning=session.speaker_conditioning,
             needs_reply_gap=self.reply_gap_samples > 0,
+            user_turn=queued.user_turn,
         )
         turn.text = queued.text
         turn.text_finished = queued.text_finished
@@ -831,6 +852,7 @@ class NativeDotsTalkerBackend:
                     QueuedReplyText(
                         reply_id=frame_input.reply_id,
                         next_patch_frame=first_patch_frame,
+                        user_turn=frame_input.user_turn,
                     )
                 )
             else:
@@ -843,6 +865,7 @@ class NativeDotsTalkerBackend:
                     reply_id=frame_input.reply_id,
                     next_patch_frame=first_patch_frame,
                     speaker_conditioning=session.speaker_conditioning,
+                    user_turn=frame_input.user_turn,
                 )
         else:
             pass
@@ -1046,102 +1069,135 @@ class NativeDotsTalkerBackend:
                 plan.turn.llm_hidden = hidden
         else:
             pass
+        unit_length = 1 + self.config.patch_size
+        saved_fm_lengths = [
+            (plan.turn, plan.turn.fm_sequence_length) for plan in plans
+        ]
         stop_flags: list[bool] = []
-        for plan in plans:
-            assert plan.turn.llm_hidden is not None
-            self.append_hidden_to_fm(plan.turn, plan.turn.llm_hidden)
-            if plan.turn.tce_pushed:
-                eos_prob = float(
-                    self.projections.eos_probability(plan.turn.llm_hidden)[0].item()
-                )
-                stop_flags.append(eos_prob > self.eos_threshold)
-            else:
-                stop_flags.append(False)
-        dots_llm_ms = (time.perf_counter() - llm_start) * 1000.0
-
-        dit_start = time.perf_counter()
+        dit_start = 0.0
+        dit_ode_ms = 0.0
+        enc_start = 0.0
+        patch_encoder_ms = 0.0
         patches: list[torch.Tensor | None] = [None] * len(plans)
         batched_dit_requests: list[DiTDecodeRequest] = []
         batched_dit_positions: list[int] = []
-        for position, plan in enumerate(plans):
-            turn = plan.turn
-            noise_patch = self.sample_noise_patch()
-            if (
-                not turn.used_eager_dit
-                and turn.dit_row is None
-                and turn.patch_count == 0
-            ):
-                turn.dit_row = self.batched_dit.alloc_row(turn.speaker_conditioning)
+        dots_llm_ms = 0.0
+        latents_appended: list[bool] = [False] * len(plans)
+        try:
+            for plan in plans:
+                assert plan.turn.llm_hidden is not None
+                if plan.turn.fm_sequence_length % unit_length != 0:
+                    raise RuntimeError(
+                        f"Talker reply {plan.turn.reply_id} fm_sequence_length="
+                        f"{plan.turn.fm_sequence_length} is not aligned to "
+                        f"unit_length={unit_length}"
+                    )
+                if plan.turn.fm_sequence_length + unit_length > int(
+                    plan.turn.fm_sequence.shape[1]
+                ):
+                    raise RuntimeError(
+                        f"Talker reply {plan.turn.reply_id} fm_sequence_length="
+                        f"{plan.turn.fm_sequence_length} exceeds capacity "
+                        f"{int(plan.turn.fm_sequence.shape[1])}"
+                    )
+                self.append_hidden_to_fm(plan.turn, plan.turn.llm_hidden)
+                if plan.turn.tce_pushed:
+                    eos_prob = float(
+                        self.projections.eos_probability(plan.turn.llm_hidden)[0].item()
+                    )
+                    stop_flags.append(eos_prob > self.eos_threshold)
+                else:
+                    stop_flags.append(False)
+            dots_llm_ms = (time.perf_counter() - llm_start) * 1000.0
+
+            dit_start = time.perf_counter()
+            for position, plan in enumerate(plans):
+                turn = plan.turn
+                noise_patch = self.sample_noise_patch()
+                if (
+                    not turn.used_eager_dit
+                    and turn.dit_row is None
+                    and turn.patch_count == 0
+                ):
+                    turn.dit_row = self.batched_dit.alloc_row(turn.speaker_conditioning)
+                else:
+                    pass
+                if (
+                    turn.dit_row is not None
+                    and not turn.used_eager_dit
+                    and turn.patch_count <= self.batched_dit.max_patches
+                ):
+                    batched_dit_requests.append(
+                        DiTDecodeRequest(
+                            row_index=turn.dit_row,
+                            fm_sequence=turn.fm_sequence,
+                            fm_cfg_sequence=turn.fm_cfg_sequence,
+                            fm_sequence_length=turn.fm_sequence_length,
+                            noise_patch=noise_patch,
+                        )
+                    )
+                    batched_dit_positions.append(position)
+                else:
+                    if turn.dit_row is not None:
+                        self.batched_dit.release_row(turn.dit_row)
+                        turn.dit_row = None
+                    else:
+                        pass
+                    turn.used_eager_dit = True
+                    patches[position] = self.batched_dit.decode_eager_single(
+                        turn.fm_sequence,
+                        turn.fm_cfg_sequence,
+                        turn.fm_sequence_length,
+                        noise_patch,
+                        turn.speaker_conditioning,
+                    )
+            if batched_dit_requests:
+                batched_patches = self.batched_dit.decode(batched_dit_requests)
+                for idx, position in enumerate(batched_dit_positions):
+                    patches[position] = batched_patches[idx : idx + 1]
             else:
                 pass
-            if (
-                turn.dit_row is not None
-                and not turn.used_eager_dit
-                and turn.patch_count <= self.batched_dit.max_patches
-            ):
-                batched_dit_requests.append(
-                    DiTDecodeRequest(
-                        row_index=turn.dit_row,
-                        fm_sequence=turn.fm_sequence,
-                        fm_cfg_sequence=turn.fm_cfg_sequence,
-                        fm_sequence_length=turn.fm_sequence_length,
-                        noise_patch=noise_patch,
+            dit_ode_ms = (time.perf_counter() - dit_start) * 1000.0
+
+            enc_start = time.perf_counter()
+            encoder_requests: list[PatchEncodeRequest] = []
+            vocoder_items: list[tuple[StreamingVocoder, torch.Tensor]] = []
+            for position, plan in enumerate(plans):
+                turn = plan.turn
+                patch = patches[position]
+                assert patch is not None
+                if (
+                    turn.patch_count < len(self.initial_silence_patches)
+                    and not turn.tce_pushed
+                ):
+                    patch = self.initial_silence_patches[turn.patch_count].to(patch)
+                else:
+                    pass
+                self.append_latent_to_fm(turn, patch)
+                latents_appended[position] = True
+                denormalized = self.denormalize_latents(patch)
+                decoder_frames = turn.vocoder_stream.front(denormalized)
+                vocoder_items.append((turn.vocoder_stream, decoder_frames))
+                if turn.encoder_row is None:
+                    turn.encoder_row = self.batched_patch_encoder.alloc_row()
+                    if turn.encoder_row is None:
+                        raise RuntimeError("BatchedPatchEncoder rows exhausted")
+                    else:
+                        pass
+                else:
+                    pass
+                encoder_requests.append(
+                    PatchEncodeRequest(
+                        row_index=turn.encoder_row, latent_patch=denormalized
                     )
                 )
-                batched_dit_positions.append(position)
-            else:
-                if turn.dit_row is not None:
-                    self.batched_dit.release_row(turn.dit_row)
-                    turn.dit_row = None
-                else:
-                    pass
-                turn.used_eager_dit = True
-                patches[position] = self.batched_dit.decode_eager_single(
-                    turn.fm_sequence,
-                    turn.fm_cfg_sequence,
-                    turn.fm_sequence_length,
-                    noise_patch,
-                    turn.speaker_conditioning,
-                )
-        if batched_dit_requests:
-            batched_patches = self.batched_dit.decode(batched_dit_requests)
-            for idx, position in enumerate(batched_dit_positions):
-                patches[position] = batched_patches[idx : idx + 1]
-        else:
-            pass
-        dit_ode_ms = (time.perf_counter() - dit_start) * 1000.0
-
-        enc_start = time.perf_counter()
-        encoder_requests: list[PatchEncodeRequest] = []
-        vocoder_items: list[tuple[StreamingVocoder, torch.Tensor]] = []
-        for position, plan in enumerate(plans):
-            turn = plan.turn
-            patch = patches[position]
-            assert patch is not None
-            if (
-                turn.patch_count < len(self.initial_silence_patches)
-                and not turn.tce_pushed
-            ):
-                patch = self.initial_silence_patches[turn.patch_count].to(patch)
-            else:
-                pass
-            self.append_latent_to_fm(turn, patch)
-            denormalized = self.denormalize_latents(patch)
-            decoder_frames = turn.vocoder_stream.front(denormalized)
-            vocoder_items.append((turn.vocoder_stream, decoder_frames))
-            if turn.encoder_row is None:
-                turn.encoder_row = self.batched_patch_encoder.alloc_row()
-                if turn.encoder_row is None:
-                    raise RuntimeError("BatchedPatchEncoder rows exhausted")
-                else:
-                    pass
-            else:
-                pass
-            encoder_requests.append(
-                PatchEncodeRequest(
-                    row_index=turn.encoder_row, latent_patch=denormalized
-                )
-            )
+        except BaseException:
+            # Roll back any turn whose hidden row was appended without its matching
+            # latent patch so fm_sequence_length stays unit-aligned.
+            for position, (turn, saved_length) in enumerate(saved_fm_lengths):
+                if not latents_appended[position]:
+                    turn.fm_sequence_length = saved_length
+            raise
         patch_embeddings = self.batched_patch_encoder.decode(encoder_requests)
         patch_encoder_ms = (time.perf_counter() - enc_start) * 1000.0
 
@@ -1181,29 +1237,51 @@ class NativeDotsTalkerBackend:
             if not plan.is_preroll and waveform.numel() > 0:
                 trimmed = turn.lead_trimmer.trim(waveform.reshape(-1))
                 if trimmed is not None and trimmed.numel() > 0:
-                    if turn.needs_reply_gap:
-                        gap_wave = torch.zeros(
-                            self.reply_gap_samples,
-                            dtype=trimmed.dtype,
-                            device=trimmed.device,
+                    session = plan.session_state
+                    if turn.mute_repeat is None:
+                        user_turn = turn.user_turn
+                        turn.mute_repeat = bool(
+                            user_turn is not None
+                            and user_turn == session.last_spoken_turn
+                            and turn.text_finished
+                            and turn.text.strip() in session.last_spoken_forms
                         )
-                        trimmed = torch.cat([gap_wave, trimmed], dim=0)
-                        turn.needs_reply_gap = False
+                        if turn.mute_repeat:
+                            logger.info(
+                                "[talker] reply %s: suppressed repeated speech",
+                                turn.reply_id,
+                            )
+                        else:
+                            session.last_spoken_turn = None
+                            session.last_spoken_forms = ()
                     else:
                         pass
-                    pcm_bytes = waveform_to_pcm16_bytes(
-                        trimmed,
-                        source_sample_rate_hz=DOTS_SAMPLE_RATE_HZ,
-                        target_sample_rate_hz=self.output_sample_rate_hz,
-                    )
-                    if pcm_bytes:
-                        step_output.pcm_patches.append(pcm_bytes)
-                        candidate_end = plan.frame_index + FRAMES_PER_PATCH
-                        if (
-                            step_output.playout_end_frame is None
-                            or candidate_end > step_output.playout_end_frame
-                        ):
-                            step_output.playout_end_frame = candidate_end
+                    if not turn.mute_repeat:
+                        if turn.needs_reply_gap:
+                            gap_wave = torch.zeros(
+                                self.reply_gap_samples,
+                                dtype=trimmed.dtype,
+                                device=trimmed.device,
+                            )
+                            trimmed = torch.cat([gap_wave, trimmed], dim=0)
+                            turn.needs_reply_gap = False
+                        else:
+                            pass
+                        pcm_bytes = waveform_to_pcm16_bytes(
+                            trimmed,
+                            source_sample_rate_hz=DOTS_SAMPLE_RATE_HZ,
+                            target_sample_rate_hz=self.output_sample_rate_hz,
+                        )
+                        if pcm_bytes:
+                            step_output.pcm_patches.append(pcm_bytes)
+                            candidate_end = plan.frame_index + FRAMES_PER_PATCH
+                            if (
+                                step_output.playout_end_frame is None
+                                or candidate_end > step_output.playout_end_frame
+                            ):
+                                step_output.playout_end_frame = candidate_end
+                            else:
+                                pass
                         else:
                             pass
                     else:
@@ -1218,6 +1296,17 @@ class NativeDotsTalkerBackend:
             else:
                 pass
             if should_stop or turn.patch_count >= turn.max_patches:
+                if (
+                    should_stop
+                    and turn.user_turn is not None
+                    and turn.text_finished
+                    and turn.patch_count > 0
+                    and turn.mute_repeat is False
+                ):
+                    plan.session_state.last_spoken_turn = turn.user_turn
+                    plan.session_state.last_spoken_forms = repeat_forms(turn.text)
+                else:
+                    pass
                 self.release_turn(turn)
                 if plan.session_state.active_turn is turn:
                     plan.session_state.active_turn = None
@@ -1227,7 +1316,7 @@ class NativeDotsTalkerBackend:
                         pass
                 else:
                     pass
-                step_output.reply_done_reason = "eos"
+                step_output.reply_done_reason = "repeat" if turn.mute_repeat else "eos"
                 step_output.reply_done_reply_id = turn.reply_id
                 if step_output.playout_end_frame is None:
                     step_output.playout_end_frame = plan.frame_index
@@ -1702,6 +1791,7 @@ class AsyncTalkerBackend:
                         reply_id=frame_input.reply_id,
                         reply_started=frame_input.reply_started,
                         reply_forced=frame_input.reply_forced,
+                        user_turn=frame_input.user_turn,
                         speech_delay_frames=frame_input.speech_delay_frames,
                         reply_token_id=frame_input.reply_token_id,
                         reply_text_delta=frame_input.reply_text_delta,
@@ -2249,6 +2339,12 @@ def parse_talker_frame_input(raw_data: object, fallback_eos: bool) -> TalkerFram
     reply_started = reply_started_val if isinstance(reply_started_val, bool) else False
     reply_forced_val = raw_data.get("reply_forced", False)
     reply_forced = reply_forced_val if isinstance(reply_forced_val, bool) else False
+    user_turn_val = raw_data.get("user_turn")
+    user_turn = (
+        user_turn_val
+        if isinstance(user_turn_val, int) and not isinstance(user_turn_val, bool)
+        else None
+    )
     delay_val = raw_data.get("speech_delay_frames", DEFAULT_SPEECH_DELAY_FRAMES)
     speech_delay_frames = (
         delay_val
@@ -2337,6 +2433,7 @@ def parse_talker_frame_input(raw_data: object, fallback_eos: bool) -> TalkerFram
         reply_id=reply_id,
         reply_started=reply_started,
         reply_forced=reply_forced,
+        user_turn=user_turn,
         speech_delay_frames=speech_delay_frames,
         reply_token_id=reply_token_id,
         reply_text_delta=reply_text_delta,

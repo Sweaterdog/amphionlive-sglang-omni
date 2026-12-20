@@ -1685,3 +1685,342 @@ def test_batched_dit_and_patch_encoder_fp32_random_pool_equivalence() -> None:
         [PatchEncodeRequest(row_index=ec, latent_patch=p_b0)]
     )
     assert (reused_enc - ref_rb0).abs().max().item() < 2e-5
+
+
+def test_repeat_suppression_mutes_identical_reply_in_same_turn() -> None:
+    """Identical finished replies in the same user_turn suppress audio and emit done reason 'repeat'."""
+    from types import SimpleNamespace
+    from sglang_omni.models.amphionlive.talker import (
+        DotsReplyTurn,
+        DotsSessionState,
+        LeadSilenceTrimmer,
+        NativeDotsTalkerBackend,
+        PlannedDotsStep,
+        TalkerStepOutput,
+        repeat_forms,
+    )
+
+    assert repeat_forms("  Hello world.  ") == ("Hello world.",)
+    assert "你好，查不了" in repeat_forms("你好，没法查")
+    assert "你好，没法查" in repeat_forms("你好，查不了")
+
+    backend = NativeDotsTalkerBackend.__new__(NativeDotsTalkerBackend)
+    backend.config = SimpleNamespace(patch_size=4)
+    backend.device = torch.device("cpu")
+    backend.dtype = torch.float32
+    backend.output_sample_rate_hz = 24000
+    backend.eos_threshold = 0.8
+    backend.reply_gap_samples = 0
+    backend.initial_silence_patches = ()
+    backend.projections = SimpleNamespace(
+        eos_probability=lambda hidden: torch.tensor([0.95]),
+        hidden_proj=lambda x: x,
+        latent_proj=lambda x: x,
+    )
+    backend.sample_noise_patch = lambda: torch.zeros(1, 4, 2)
+    backend.append_hidden_to_fm = lambda turn, hidden: setattr(
+        turn, "fm_sequence_length", turn.fm_sequence_length + 1
+    )
+    backend.append_latent_to_fm = lambda turn, patch: setattr(
+        turn, "fm_sequence_length", turn.fm_sequence_length + 4
+    )
+    backend.denormalize_latents = lambda patch: patch
+    backend.batched_dit = SimpleNamespace(
+        max_patches=8,
+        alloc_row=lambda cond: 0,
+        release_row=lambda row: None,
+        decode=lambda reqs: torch.zeros(len(reqs), 4, 2),
+        decode_eager_single=lambda *args: torch.zeros(1, 4, 2),
+    )
+    backend.batched_patch_encoder = SimpleNamespace(
+        alloc_row=lambda: 0,
+        release_row=lambda row: None,
+        decode=lambda reqs: torch.zeros(len(reqs), 1, 2),
+    )
+    backend.batched_llm = SimpleNamespace(
+        release_row=lambda row: None,
+        step=lambda rows, emb: torch.zeros(len(rows), 1, 2),
+    )
+    backend.run_llm_batch = lambda turns, embs: [torch.zeros(1, 1, 2) for _ in turns]
+    backend.batch_vocoder = SimpleNamespace(
+        run=lambda items: [torch.ones(1, 480) * 0.1 for _ in items]
+    )
+
+    def make_turn(reply_id: int, user_turn: int, text: str) -> DotsReplyTurn:
+        return DotsReplyTurn(
+            reply_id=reply_id,
+            llm_row=0,
+            dit_row=0,
+            encoder_row=0,
+            fm_sequence=torch.zeros(1, 40, 2),
+            fm_cfg_sequence=torch.zeros(1, 40, 2),
+            speaker_conditioning=torch.zeros(1, 2),
+            vocoder_stream=SimpleNamespace(front=lambda x: x),
+            lead_trimmer=LeadSilenceTrimmer(budget_samples=0, sample_rate_hz=24000),
+            next_patch_frame=0,
+            max_patches=8,
+            llm_hidden=torch.zeros(1, 1, 2),
+            tce_pushed=True,
+            text=text,
+            text_finished=True,
+            user_turn=user_turn,
+        )
+
+    session = DotsSessionState(
+        session_key="repeat-test", speaker_conditioning=torch.zeros(1, 2)
+    )
+
+    # First reply plays normally and records (user_turn=3, repeat_forms).
+    turn1 = make_turn(1, 3, "Sure, checking that now.")
+    session.active_turn = turn1
+    out1 = [TalkerStepOutput()]
+    backend.execute_planned_batch(
+        [
+            PlannedDotsStep(
+                session_index=0,
+                session_state=session,
+                turn=turn1,
+                frame_index=1,
+                action="repeat",
+                token_id=None,
+                is_final_token=False,
+                is_preroll=False,
+            )
+        ],
+        out1,
+    )
+    assert out1[0].pcm_patches
+    assert out1[0].reply_done_reason == "eos"
+    assert session.last_spoken_turn == 3
+    assert session.last_spoken_forms == ("Sure, checking that now.",)
+
+    # Identical reply in same user_turn is muted with reply_done_reason == "repeat".
+    turn2 = make_turn(2, 3, "Sure, checking that now.")
+    session.active_turn = turn2
+    out2 = [TalkerStepOutput()]
+    backend.execute_planned_batch(
+        [
+            PlannedDotsStep(
+                session_index=0,
+                session_state=session,
+                turn=turn2,
+                frame_index=5,
+                action="repeat",
+                token_id=None,
+                is_final_token=False,
+                is_preroll=False,
+            )
+        ],
+        out2,
+    )
+    assert out2[0].pcm_patches == []
+    assert out2[0].reply_done_reason == "repeat"
+
+    # Same text on a NEW user_turn plays normally.
+    turn3 = make_turn(3, 4, "Sure, checking that now.")
+    session.active_turn = turn3
+    out3 = [TalkerStepOutput()]
+    backend.execute_planned_batch(
+        [
+            PlannedDotsStep(
+                session_index=0,
+                session_state=session,
+                turn=turn3,
+                frame_index=9,
+                action="repeat",
+                token_id=None,
+                is_final_token=False,
+                is_preroll=False,
+            )
+        ],
+        out3,
+    )
+    assert out3[0].pcm_patches
+    assert out3[0].reply_done_reason == "eos"
+
+
+def test_dit_unit_alignment_validation_and_rollback() -> None:
+    """DiT rejects non-unit-aligned history and Talker rolls back fm_sequence_length on failure."""
+    from types import SimpleNamespace
+    from sglang_omni.models.amphionlive.dots_native.config import (
+        DotsDiTConfig,
+        DotsLlmConfig,
+        DotsModelConfig,
+        DotsPatchEncoderConfig,
+        DotsVocoderConfig,
+    )
+    from sglang_omni.models.amphionlive.dots_native.dit import (
+        BatchedDiT,
+        DiTDecodeRequest,
+        DiTModel,
+    )
+    from sglang_omni.models.amphionlive.talker import (
+        DotsReplyTurn,
+        DotsSessionState,
+        LeadSilenceTrimmer,
+        NativeDotsTalkerBackend,
+        PlannedDotsStep,
+        TalkerStepOutput,
+    )
+
+    cfg = DotsModelConfig(
+        latent_dim=8,
+        patch_size=4,
+        campplus_embedding_size=16,
+        xvec_max_audio_seconds=10.0,
+        fm_sigma=1e-5,
+        llm=DotsLlmConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            rms_norm_eps=1e-6,
+            rope_theta=10000.0,
+            max_position_embeddings=128,
+            tie_word_embeddings=False,
+        ),
+        dit=DotsDiTConfig(
+            hidden_size=16,
+            ffn_hidden_size=32,
+            num_layers=2,
+            num_heads=2,
+            modulation=True,
+            qkv_bias=True,
+            qk_norm=True,
+            norm_layer="RMSNorm",
+            rotary_bias=True,
+            rotary_theta=10000.0,
+        ),
+        patch_encoder=DotsPatchEncoderConfig(
+            hidden_size=16,
+            ffn_hidden_size=32,
+            num_layers=2,
+            num_heads=2,
+            norm_layer="RMSNorm",
+            input_dim=8,
+            causal=True,
+            qkv_bias=True,
+            qk_norm=True,
+            rotary_bias=True,
+            rotary_theta=10000.0,
+        ),
+        vocoder=DotsVocoderConfig(
+            sample_rate=48000,
+            upsample_rates=(2,),
+            upsample_kernel_sizes=(4,),
+            upsample_initial_channel=16,
+            resblock="1",
+            resblock_kernel_sizes=(3,),
+            resblock_dilation_sizes=((1, 3),),
+            downsample_rates=(2,),
+            downsample_channels=(16,),
+            activation="snake",
+            snake_logscale=False,
+            latent_dim=8,
+            causal=True,
+            mi_num_layers=1,
+            causal_encoder=True,
+            use_bias_at_final=True,
+            use_tanh_at_final=True,
+            num_decoder_lookahead=1,
+            num_encoder_lookahead=1,
+        ),
+    )
+    dit = BatchedDiT(
+        DiTModel(cfg),
+        torch.nn.Linear(8, 16),
+        latent_patch_size=cfg.patch_size,
+        max_rows=1,
+        max_patches=8,
+        length_buckets=(4, 8),
+        ode_steps=2,
+        guidance_scale=1.5,
+        enable_cuda_graph=False,
+        enable_compile=False,
+    )
+    row = dit.alloc_row(torch.zeros(1, 16))
+    assert row is not None
+    # fm_sequence_length=1482 -> prefix_length=1481 (1481 % 5 == 1) must raise unit-aligned error.
+    with pytest.raises(RuntimeError, match="unit-aligned"):
+        dit.decode(
+            [
+                DiTDecodeRequest(
+                    row_index=row,
+                    fm_sequence=torch.zeros(1, 16, 16),
+                    fm_cfg_sequence=torch.zeros(1, 16, 16),
+                    fm_sequence_length=1482,
+                    noise_patch=torch.zeros(1, 4, 8),
+                )
+            ]
+        )
+    with pytest.raises(RuntimeError, match="unit-aligned"):
+        dit.decode_eager_single(
+            torch.zeros(1, 16, 16),
+            torch.zeros(1, 16, 16),
+            1287,
+            torch.zeros(1, 4, 8),
+            torch.zeros(1, 16),
+        )
+
+    # Talker rolls back fm_sequence_length if DiT throws after append_hidden_to_fm.
+    backend = NativeDotsTalkerBackend.__new__(NativeDotsTalkerBackend)
+    backend.config = SimpleNamespace(patch_size=4)
+    backend.device = torch.device("cpu")
+    backend.dtype = torch.float32
+    backend.eos_threshold = 0.8
+    backend.projections = SimpleNamespace(
+        eos_probability=lambda hidden: torch.tensor([0.0]),
+        hidden_proj=lambda x: x,
+        latent_proj=lambda x: x,
+    )
+    backend.sample_noise_patch = lambda: torch.zeros(1, 4, 8)
+    backend.append_hidden_to_fm = lambda turn, hidden: setattr(
+        turn, "fm_sequence_length", turn.fm_sequence_length + 1
+    )
+
+    def boom(_reqs):
+        raise RuntimeError("injected dit failure")
+
+    backend.batched_dit = SimpleNamespace(
+        max_patches=8,
+        alloc_row=lambda cond: 0,
+        release_row=lambda r: None,
+        decode=boom,
+    )
+    turn = DotsReplyTurn(
+        reply_id=1,
+        llm_row=0,
+        dit_row=0,
+        encoder_row=0,
+        fm_sequence=torch.zeros(1, 50, 16),
+        fm_cfg_sequence=torch.zeros(1, 50, 16),
+        speaker_conditioning=torch.zeros(1, 16),
+        vocoder_stream=SimpleNamespace(front=lambda x: x),
+        lead_trimmer=LeadSilenceTrimmer(budget_samples=0, sample_rate_hz=24000),
+        next_patch_frame=0,
+        max_patches=8,
+        fm_sequence_length=10,
+        llm_hidden=torch.zeros(1, 1, 16),
+    )
+    session = DotsSessionState(
+        session_key="rollback-test", speaker_conditioning=torch.zeros(1, 16)
+    )
+    with pytest.raises(RuntimeError, match="injected dit failure"):
+        backend.execute_planned_batch(
+            [
+                PlannedDotsStep(
+                    session_index=0,
+                    session_state=session,
+                    turn=turn,
+                    frame_index=1,
+                    action="repeat",
+                    token_id=None,
+                    is_final_token=False,
+                    is_preroll=False,
+                )
+            ],
+            [TalkerStepOutput()],
+        )
+    assert turn.fm_sequence_length == 10

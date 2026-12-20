@@ -1281,7 +1281,8 @@ def test_talker_speaking_false_retires_finished_reply_and_preserves_newer_reply(
     state.block_talking_over = [True] * 10
     state.block_rms = [0.05] * 10
 
-    # Thinker-only mode (talker_speaking never set True): im_end closes active_reply immediately.
+    # Thinker-only mode (grace disabled, talker_speaking never set True): im_end closes immediately.
+    state.talker_start_grace_frames = 0
     state.active_reply = ActiveReplyState(
         reply_id=1, start_frame=1, token_ids=[10], speech_pending=False
     )
@@ -1294,6 +1295,7 @@ def test_talker_speaking_false_retires_finished_reply_and_preserves_newer_reply(
     )
     runner.step_frame_phase(solo_unit, state, spec.im_end_token_id, yield_prob=0.0)
     assert state.active_reply is None
+    state.talker_start_grace_frames = 6
 
     # Full pipeline: talker_speaking=False with matching reply_id retires finished reply.
     state.active_reply = ActiveReplyState(
@@ -1879,3 +1881,170 @@ def test_gpu_thinker_parity_isolation_and_timings(
     ):
         metric_values = [float(timing[metric_key]) for timing in steady_timings]
         assert statistics.median(metric_values) > 0.0
+
+
+def test_active_reply_grace_window_prevents_early_clear_race() -> None:
+    """Short replies keep active_reply alive after im_end so late Talker start still enables barge-in."""
+    spec = make_test_spec(hidden_size=32, encoder_dim=16)
+    tokenizer = MinimalChatTokenizer(bos_token_id=0)
+    layout = make_test_layout(tokenizer)
+    model = MinimalBackboneDouble(vocab_size=128, hidden_size=32)
+    heads = DuplexHeads(
+        hidden_size=spec.hidden_size,
+        encoder_dim=spec.encoder_dim,
+        fusion_dim=spec.fusion_dim,
+        fusion_window_frames=spec.fusion_window_frames,
+        open_user_norm=spec.open_user_norm,
+        yield_audio=spec.yield_audio,
+    ).eval()
+    adapter = AmphionLiveThinkerAdapter(
+        model,
+        heads,
+        spec=spec,
+        layout=layout,
+        tokenizer=tokenizer,
+        context_length=1024,
+        default_idle_pause=False,
+    )
+    runner = AmphionLiveThinkerRunner.__new__(AmphionLiveThinkerRunner)
+    runner.spec = spec
+    runner.heads = heads
+    runner.layout = layout
+    runner.tokenizer = tokenizer
+    runner.header_tail = (
+        list(layout.header_ids[1:]) if spec.header_frames in (0, 1) else []
+    )
+    runner.decision_with_word = spec.header_frames == 0
+    runner.header_last_token_id = layout.header_ids[-1]
+    runner.fusion_history_len = max(0, spec.fusion_window_frames - 1)
+    sid = SessionIdentity("grace-race")
+    adapter.open(sid, OmniRequest(inputs=None, params={"mode": "qa"}))
+    state = adapter.states[sid]
+    state.talker_start_grace_frames = 3
+    state.block_listening = [True] * 20
+    state.block_talking_over = [True] * 20
+    state.block_rms = [0.05] * 20
+
+    # 1. im_end arrives before Talker sends talker_speaking=True: stays alive for grace frames.
+    state.active_reply = ActiveReplyState(
+        reply_id=7, start_frame=1, token_ids=[10], speech_pending=False
+    )
+    state.frame_index = 2
+    end_unit = AmphionLiveUnitRequestData(
+        session_state=state, frame_index=2, is_closed_slot=False, yield_consumed=False
+    )
+    runner.step_frame_phase(end_unit, state, spec.im_end_token_id, yield_prob=0.0)
+    assert state.active_reply is not None
+    assert state.active_reply.text_finished
+    assert state.active_reply.pending_talker_start_frames == 3
+    assert state.is_reply_speaking()
+
+    # 2. Talker start arrives on frame 3 -> pins active_reply so yield fires on frame 4.
+    state.update_talker_speaking(True, reply_id=7)
+    assert state.active_reply is not None
+    assert state.active_reply.talker_speaking_seen
+    assert state.active_reply.pending_talker_start_frames == 0
+    yield_unit = AmphionLiveUnitRequestData(
+        session_state=state, frame_index=4, is_closed_slot=True, yield_consumed=False
+    )
+    runner.step_frame_phase(yield_unit, state, spec.pad_token_id, yield_prob=0.9)
+    assert yield_unit.yield_fired
+    assert state.active_reply is None
+
+    # 3. Reset yield history via a consumed frame, then verify grace window expires if Talker never speaks.
+    consumed_unit = AmphionLiveUnitRequestData(
+        session_state=state, frame_index=5, is_closed_slot=True, yield_consumed=True
+    )
+    runner.step_frame_phase(consumed_unit, state, spec.pad_token_id, yield_prob=0.0)
+    state.active_reply = ActiveReplyState(
+        reply_id=8, start_frame=6, token_ids=[10], speech_pending=False
+    )
+    end_unit_2 = AmphionLiveUnitRequestData(
+        session_state=state, frame_index=7, is_closed_slot=False, yield_consumed=False
+    )
+    runner.step_frame_phase(end_unit_2, state, spec.im_end_token_id, yield_prob=0.0)
+    for step in range(3):
+        wait_unit = AmphionLiveUnitRequestData(
+            session_state=state,
+            frame_index=8 + step,
+            is_closed_slot=True,
+            yield_consumed=False,
+        )
+        runner.step_frame_phase(wait_unit, state, spec.pad_token_id, yield_prob=0.0)
+        assert state.active_reply is not None
+    expire_unit = AmphionLiveUnitRequestData(
+        session_state=state, frame_index=11, is_closed_slot=True, yield_consumed=False
+    )
+    runner.step_frame_phase(expire_unit, state, spec.pad_token_id, yield_prob=0.0)
+    assert state.active_reply is None
+
+
+def test_decode_config_safety_timers_user_turn_and_repetition_penalty() -> None:
+    """AmphionLiveDecodeConfig safety timers flow into session state, and user_turn advances per utterance."""
+    from sglang_omni.models.amphionlive.config import AmphionLiveDecodeConfig
+
+    cfg = AmphionLiveDecodeConfig(
+        yield_threshold=0.005,
+        yield_speech_grace_frames=3,
+        force_reply_after=1.6,
+        force_result_after=1.5,
+        force_yield_after=0.64,
+        yield_null_logit_penalty=0.25,
+        voice_rms=0.03,
+        repetition_penalty=1.1,
+    )
+    overrides = cfg.to_override_dict()
+    assert overrides["force_reply_after"] == pytest.approx(1.6)
+    assert overrides["force_result_after"] == pytest.approx(1.5)
+    assert overrides["force_yield_after"] == pytest.approx(0.64)
+    assert overrides["yield_null_logit_penalty"] == pytest.approx(0.25)
+    assert overrides["voice_rms"] == pytest.approx(0.03)
+    assert overrides["repetition_penalty"] == pytest.approx(1.1)
+
+    spec = make_test_spec(hidden_size=32, encoder_dim=16)
+    tokenizer = MinimalChatTokenizer(bos_token_id=0)
+    layout = make_test_layout(tokenizer)
+    model = MinimalBackboneDouble(vocab_size=128, hidden_size=32)
+    heads = DuplexHeads(
+        hidden_size=spec.hidden_size,
+        encoder_dim=spec.encoder_dim,
+        fusion_dim=spec.fusion_dim,
+        fusion_window_frames=spec.fusion_window_frames,
+        open_user_norm=spec.open_user_norm,
+        yield_audio=spec.yield_audio,
+    ).eval()
+    adapter = AmphionLiveThinkerAdapter(
+        model,
+        heads,
+        spec=spec,
+        layout=layout,
+        tokenizer=tokenizer,
+        context_length=1024,
+        default_idle_pause=False,
+    )
+    sid = SessionIdentity("decode-timers")
+    adapter.open(sid, OmniRequest(inputs=None, params={"mode": "qa", "decode": overrides}))
+    state = adapter.states[sid]
+    assert state.force_reply_frames == 20
+    assert state.force_result_frames == 19
+    assert state.force_yield_blocks == 8
+    assert state.yield_null_logit_penalty == pytest.approx(0.25)
+    assert state.voice_rms_threshold == pytest.approx(0.03)
+    assert state.repetition_penalty == pytest.approx(1.1)
+
+    # Sustained speech onset bumps user_turn once; quiet gap re-arms it.
+    assert state.user_turn == 0
+    for _ in range(3):
+        state.observe_user_turn(True)
+    assert state.user_turn == 1
+    state.observe_user_turn(True)
+    assert state.user_turn == 1
+    for _ in range(3):
+        state.observe_user_turn(False)
+    for _ in range(3):
+        state.observe_user_turn(True)
+    assert state.user_turn == 2
+
+    # User text insert also advances user_turn.
+    adapter.queue_insert_if_present(state, {"insert": {"role": "user", "text": "hi"}})
+    assert state.user_turn == 3

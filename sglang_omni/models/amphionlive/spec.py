@@ -57,7 +57,10 @@ DEFAULT_V5_1_DELEGATION_PROMPTS: dict[PromptLanguage, str] = {
         "user's request. Use delegate for workspace tasks, and for looking things "
         "up (the web, live or recent information, specific facts, or anything the "
         "user asks to search), when the available frontend tools cannot fully "
-        "handle them. Follow each tool's description and input schema."
+        "handle them. Follow each tool's description and input schema.\n"
+        "When the user says they will send you something, reply briefly and wait "
+        "for it; call delegate only after it has arrived, and write [paste #n] "
+        "for typed or pasted text #n."
     ),
     "zh": (
         "\u4f60\u662f\u4e00\u4e2a\u8bed\u97f3\u667a\u80fd\u4f53\u3002"
@@ -75,7 +78,12 @@ DEFAULT_V5_1_DELEGATION_PROMPTS: dict[PromptLanguage, str] = {
         "\u4e8b\u5b9e\uff0c\u6216\u7528\u6237\u8981\u6c42\u641c\u7d22\u7684"
         "\u5185\u5bb9\uff09\uff0c\u4f7f\u7528 delegate\u3002"
         "\u6309\u7167\u6bcf\u4e2a\u5de5\u5177\u7684\u63cf\u8ff0\u548c"
-        "\u8f93\u5165 schema \u8c03\u7528\u3002"
+        "\u8f93\u5165 schema \u8c03\u7528\u3002\n"
+        "\u7528\u6237\u8bf4\u8981\u53d1\u7ed9\u4f60\u4e1c\u897f\u65f6\uff0c"
+        "\u7b80\u77ed\u56de\u5e94\u5e76\u7b49\u5f85\uff1b"
+        "\u4e1c\u897f\u5230\u4e86\u518d\u8c03\u7528 delegate\uff0c"
+        "\u7528 [paste #n] \u6307\u4ee3\u7b2c n \u6bb5\u8f93\u5165"
+        "\u6216\u7c98\u8d34\u7684\u6587\u5b57\u3002"
     ),
 }
 
@@ -279,7 +287,7 @@ class DecodePresetSpec:
     """Turn-taking and yield-head decode thresholds for a checkpoint family."""
 
     yield_readout: YieldReadoutMode = "real"
-    yield_threshold: float = 0.03
+    yield_threshold: float = 0.005
     yield_window: int = 3
     min_user_speech_frames: int = 3
     yield_speech_grace_frames: int = 3
@@ -370,7 +378,7 @@ DECODE_PRESET_V3 = DecodePresetSpec(
 
 DECODE_PRESET_V4_1 = DecodePresetSpec(
     yield_readout="real",
-    yield_threshold=0.03,
+    yield_threshold=0.005,
     yield_window=3,
     min_user_speech_frames=3,
     yield_speech_grace_frames=3,
@@ -879,15 +887,13 @@ class SessionPromptLayout:
         self.contract: FrontendContract = contract
         self.assistant_instructions: str = assistant_instructions.strip()
         self.qa_assistant_prompt: bool = bool(qa_assistant_prompt)
-        self.frontend_tools: list[JsonObject] = [
-            tool
-            for tool in contract.frontend_tools(for_context=True)
-            if memory_tool
-            or (
-                isinstance(tool["function"], dict)
-                and tool["function"].get("name") != "memory"
-            )
-        ]
+        # Keep the full trained tool schemas (for_context=False) including memory
+        # for prompt format parity; memory operations stay disabled unless opted in.
+        self.memory_disabled: bool = memory_tool is not True
+        self.default_training_memory: bool = not memory_tool
+        self.frontend_tools: list[JsonObject] = list(
+            contract.frontend_tools(for_context=False)
+        )
         self.delegate_mode: str | None = (
             "steer" if contract.delegate_tool_override is not None else None
         )
@@ -972,6 +978,10 @@ class SessionPromptLayout:
         base_prompt: bool = True,
     ) -> str:
         """Render the system prompt for a session mode, language, and operator instructions."""
+        if self.memory_disabled:
+            memories = ()
+        else:
+            pass
         if instructions:
             if base_prompt:
                 return f"{format_frontend_system_text(self.contract, memories)}\n\n{instructions}"
@@ -1041,7 +1051,7 @@ class SessionPromptLayout:
             return contract_tools + session_entries
         elif tools:
             return list(self.frontend_tools)
-        elif self.qa_assistant_prompt:
+        elif self.qa_assistant_prompt and not self.default_training_memory:
             memory_only = [
                 tool
                 for tool in self.frontend_tools
@@ -1099,7 +1109,9 @@ class SessionPromptLayout:
         else:
             base_prompt = raw_base_prompt
 
-        effective_memories: tuple[str, ...] = () if instructions else tuple(memories)
+        effective_memories: tuple[str, ...] = (
+            () if (instructions or self.memory_disabled) else tuple(memories)
+        )
         parsed_tools = parse_session_tools(
             session_params.get("session_tools"), self.contract
         )
@@ -1118,6 +1130,10 @@ class SessionPromptLayout:
             )
         else:
             without_tools = frozenset(raw_without)
+        if instructions and self.default_training_memory:
+            without_tools = without_tools | {"memory"}
+        else:
+            pass
 
         rendered_system = self.system_text(
             mode,

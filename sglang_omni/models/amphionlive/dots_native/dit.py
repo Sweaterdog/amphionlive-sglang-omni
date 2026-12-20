@@ -1343,8 +1343,20 @@ class BatchedDiT:
 
         for request in requests:
             prefix_length = request.fm_sequence_length - self.hidden_patch_size
+            if prefix_length < 0:
+                raise RuntimeError(
+                    f"DiT row {request.row_index} fm_sequence_length="
+                    f"{request.fm_sequence_length} is shorter than "
+                    f"hidden_patch_size={self.hidden_patch_size}"
+                )
             patch_count, remainder = divmod(prefix_length, self.unit_length)
-            if remainder != 0 or patch_count > self.max_patches:
+            if remainder != 0:
+                raise RuntimeError(
+                    f"FlowMatching DiT expects finalized history to be unit-aligned: "
+                    f"row={request.row_index} prefix_length={prefix_length} "
+                    f"unit_length={self.unit_length}"
+                )
+            if patch_count > self.max_patches:
                 raise RuntimeError(
                     f"DiT row {request.row_index} prefix_length={prefix_length} exceeds capacity {self.max_patches}"
                 )
@@ -1419,6 +1431,16 @@ class BatchedDiT:
     ) -> torch.Tensor:
         """Unbounded eager fallback for replies exceeding max_patches."""
         prefix_length = fm_sequence_length - self.hidden_patch_size
+        if prefix_length < 0:
+            raise RuntimeError(
+                f"DiT eager fallback fm_sequence_length={fm_sequence_length} is "
+                f"shorter than hidden_patch_size={self.hidden_patch_size}"
+            )
+        if prefix_length % self.unit_length != 0:
+            raise RuntimeError(
+                f"FlowMatching DiT expects finalized history to be unit-aligned: "
+                f"prefix_length={prefix_length} unit_length={self.unit_length}"
+            )
         total_length = fm_sequence_length + self.latent_patch_size
         modulations = self.compute_modulations(speaker_conditioning)
         latent_state = noise_patch.reshape(

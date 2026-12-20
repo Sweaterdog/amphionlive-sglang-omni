@@ -66,6 +66,14 @@ class AmphionLiveDecodeConfig(BaseModel):
     start_pad_bias: float | None = None
     bias_window: tuple[int, int] | None = None
     eos_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    force_reply_after: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    force_result_after: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    force_yield_after: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    yield_null_logit_penalty: float | None = Field(
+        default=None, ge=0.0, allow_inf_nan=False
+    )
+    voice_rms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    repetition_penalty: float | None = Field(default=None, ge=1.0, allow_inf_nan=False)
     replay_barge_in: bool = True
 
     @model_validator(mode="after")
@@ -115,6 +123,30 @@ class AmphionLiveDecodeConfig(BaseModel):
             pass
         if self.eos_threshold is not None:
             overrides["eos_threshold"] = self.eos_threshold
+        else:
+            pass
+        if self.force_reply_after is not None:
+            overrides["force_reply_after"] = self.force_reply_after
+        else:
+            pass
+        if self.force_result_after is not None:
+            overrides["force_result_after"] = self.force_result_after
+        else:
+            pass
+        if self.force_yield_after is not None:
+            overrides["force_yield_after"] = self.force_yield_after
+        else:
+            pass
+        if self.yield_null_logit_penalty is not None:
+            overrides["yield_null_logit_penalty"] = self.yield_null_logit_penalty
+        else:
+            pass
+        if self.voice_rms is not None:
+            overrides["voice_rms"] = self.voice_rms
+        else:
+            pass
+        if self.repetition_penalty is not None:
+            overrides["repetition_penalty"] = self.repetition_penalty
         else:
             pass
         return overrides

@@ -583,6 +583,7 @@ def test_dual_protocol_equivalence_over_shared_client() -> None:
             )
             ready = websocket.receive_json()
             assert ready["type"] == "session.ready"
+            assert ready["memory_enabled"] is False
             assert ready["input_sample_rate"] == INPUT_SAMPLE_RATE_HZ
             assert ready["output_sample_rate"] == OUTPUT_SAMPLE_RATE_HZ
             assert ready["frame_ms"] == FRAME_DURATION_MS

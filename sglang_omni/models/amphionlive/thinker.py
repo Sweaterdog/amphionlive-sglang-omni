@@ -93,6 +93,9 @@ DEFAULT_REPLAY_MAX_FRAMES = 25
 RECENT_USER_HISTORY_FRAMES = 64
 BARGE_IN_QUIET_TOLERANCE_FRAMES = 3
 USER_RUN_QUIET_TOLERANCE_FRAMES = 1
+USER_TURN_CONFIRM_BLOCKS = 3
+USER_TURN_QUIET_BLOCKS = 3
+DEFAULT_TALKER_START_GRACE_FRAMES = 6
 IDLE_PAUSE_QUIET_FRAMES = 37
 EXTRA_REQUEST_SLOTS = 2
 HYBRID_DECODE_GRAPH_BUFFER_SLOTS = 64
@@ -485,6 +488,8 @@ class ActiveReplyState:
     text_finished: bool = False
     sent_chars: int = 0
     speech_pending: bool = True
+    talker_speaking_seen: bool = False
+    pending_talker_start_frames: int = 0
 
 
 @dataclass(kw_only=True)
@@ -505,6 +510,8 @@ class AmphionLiveSessionState:
     force_min_speech_blocks: int = 5
     force_result_frames: int = 0
     force_yield_blocks: int = 0
+    repetition_penalty: float = 1.0
+    talker_start_grace_frames: int = DEFAULT_TALKER_START_GRACE_FRAMES
     apply_bias_window: bool = True
     fusion_rows: list[torch.Tensor] = field(default_factory=list)
     position_count: int = 0
@@ -542,6 +549,31 @@ class AmphionLiveSessionState:
     talker_speaking: bool = False
     talker_speaking_reply_id: int | None = None
     yielded_reply_ids: set[int] = field(default_factory=set)
+    user_turn: int = 0
+    user_turn_speech_run: int = 0
+    user_turn_quiet_run: int = 0
+    user_turn_active: bool = False
+
+    def observe_user_turn(self, is_speech: bool) -> None:
+        """Advance user_turn once per sustained utterance after a quiet gap."""
+        if is_speech:
+            self.user_turn_quiet_run = 0
+            self.user_turn_speech_run += 1
+            if (
+                not self.user_turn_active
+                and self.user_turn_speech_run >= USER_TURN_CONFIRM_BLOCKS
+            ):
+                self.user_turn += 1
+                self.user_turn_active = True
+            else:
+                pass
+        else:
+            self.user_turn_speech_run = 0
+            self.user_turn_quiet_run += 1
+            if self.user_turn_quiet_run >= USER_TURN_QUIET_BLOCKS:
+                self.user_turn_active = False
+            else:
+                pass
 
     def update_talker_speaking(
         self,
@@ -562,6 +594,13 @@ class AmphionLiveSessionState:
         self.talker_speaking = bool(speaking)
         self.talker_speaking_reply_id = reply_id
         if (
+            self.talker_speaking
+            and self.active_reply is not None
+            and (reply_id is None or reply_id == self.active_reply.reply_id)
+        ):
+            self.active_reply.talker_speaking_seen = True
+            self.active_reply.pending_talker_start_frames = 0
+        elif (
             not self.talker_speaking
             and self.active_reply is not None
             and self.active_reply.text_finished
@@ -576,7 +615,11 @@ class AmphionLiveSessionState:
             self.active_reply is not None
             and self.active_reply.reply_id not in self.yielded_reply_ids
             and not self.active_reply.speech_pending
-            and (self.talker_speaking or not self.active_reply.text_finished)
+            and (
+                self.talker_speaking
+                or not self.active_reply.text_finished
+                or self.active_reply.pending_talker_start_frames > 0
+            )
         )
 
     def is_speech_at(self, block_index: int, *, over_reply: bool = False) -> bool:
@@ -858,6 +901,7 @@ class AmphionLiveUnitRequestData(SGLangARRequestData):
     reply_id: int | None = None
     reply_started: bool = False
     reply_forced: bool = False
+    user_turn: int | None = None
     reply_token_id: int | None = None
     reply_text_delta: str = ""
     reply_text: str = ""
@@ -1525,6 +1569,7 @@ class AmphionLiveThinkerRunner(ModelRunner):
         unit_data.reply_id = new_reply.reply_id
         unit_data.reply_started = True
         unit_data.reply_forced = force_start
+        unit_data.user_turn = state.user_turn
         return new_reply
 
     def step_frame_phase(
@@ -1557,7 +1602,13 @@ class AmphionLiveThinkerRunner(ModelRunner):
             and state.active_reply.text_finished
             and not state.talker_speaking
         ):
-            state.active_reply = None
+            if (
+                not state.active_reply.talker_speaking_seen
+                and state.active_reply.pending_talker_start_frames > 0
+            ):
+                state.active_reply.pending_talker_start_frames -= 1
+            else:
+                state.active_reply = None
         else:
             pass
         speaking = state.is_reply_speaking()
@@ -1606,10 +1657,19 @@ class AmphionLiveThinkerRunner(ModelRunner):
                 unit_data.reply_text = decode_tokens_text(
                     self.tokenizer, state.active_reply.token_ids
                 )
-                if not state.talker_speaking:
-                    state.active_reply = None
-                else:
+                if state.talker_speaking:
                     pass
+                elif (
+                    not state.active_reply.talker_speaking_seen
+                    and state.talker_start_grace_frames > 0
+                ):
+                    # Keep active_reply briefly alive so an async Talker start event
+                    # for a short reply can still arm barge-in yield checking.
+                    state.active_reply.pending_talker_start_frames = (
+                        state.talker_start_grace_frames
+                    )
+                else:
+                    state.active_reply = None
             else:
                 state.active_reply.speech_pending = False
                 state.active_reply.token_ids.append(token_id)
@@ -1833,6 +1893,49 @@ class AmphionLiveThinkerRunner(ModelRunner):
                 frame_logits[:, self.spec.pad_token_id] += bias_tensor
             else:
                 pass
+            special_token_ids = (
+                self.spec.pad_token_id,
+                self.spec.im_start_token_id,
+                self.spec.im_end_token_id,
+                self.spec.tool_open_token_id,
+                self.spec.tool_close_token_id,
+            )
+            cloned_for_rep = has_pad_bias
+            for frame_pos, unit_data in enumerate(frame_units):
+                state = unit_data.session_state
+                assert state is not None
+                if (
+                    state.repetition_penalty > 1.0
+                    and state.active_reply is not None
+                    and not state.active_reply.text_finished
+                    and state.active_reply.token_ids
+                ):
+                    content_ids = {
+                        tok_id
+                        for tok_id in state.active_reply.token_ids
+                        if tok_id not in special_token_ids
+                        and 0 <= tok_id < frame_logits.shape[1]
+                    }
+                    if content_ids:
+                        if not cloned_for_rep:
+                            frame_logits = frame_logits.clone()
+                            cloned_for_rep = True
+                        else:
+                            pass
+                        idx_tensor = torch.tensor(
+                            sorted(content_ids),
+                            dtype=torch.long,
+                            device=frame_logits.device,
+                        )
+                        selected = frame_logits[frame_pos, idx_tensor]
+                        penalty = state.repetition_penalty
+                        frame_logits[frame_pos, idx_tensor] = torch.where(
+                            selected > 0, selected / penalty, selected * penalty
+                        )
+                    else:
+                        pass
+                else:
+                    pass
             frame_argmax_tensor = frame_logits.argmax(dim=-1)
 
             yield_start = time.perf_counter()
@@ -2155,6 +2258,13 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         force_yield_blocks = seconds_to_frame_count(
             parse_optional_float(decode_overrides, "force_yield_after", 0.0)
         )
+        repetition_penalty = parse_optional_float(
+            decode_overrides, "repetition_penalty", 1.0
+        )
+        if not math.isfinite(repetition_penalty) or repetition_penalty < 1.0:
+            raise ValueError("repetition_penalty must be finite and >= 1.0")
+        else:
+            pass
 
         self.states[session_identity] = AmphionLiveSessionState(
             mode=mode,
@@ -2171,6 +2281,7 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             force_min_speech_blocks=force_min_speech_blocks,
             force_result_frames=force_result_frames,
             force_yield_blocks=force_yield_blocks,
+            repetition_penalty=repetition_penalty,
             apply_bias_window=apply_bias_window,
         )
         self.sync_coalesce_target()
@@ -2227,6 +2338,10 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
                     and raw_text.startswith(("result done", "result failed"))
                 ):
                     state.result_wait_frames = 0
+                elif raw_role == "user":
+                    state.user_turn += 1
+                    state.user_turn_active = False
+                    state.user_turn_speech_run = 0
                 else:
                     pass
                 state.is_idle_paused = False
@@ -2484,6 +2599,9 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         state.block_rms.append(block_rms)
         state.block_listening.append(is_listening)
         state.block_talking_over.append(is_talking_over)
+        state.observe_user_turn(
+            is_talking_over if state.is_reply_speaking() else is_listening
+        )
 
         needs_system_prefill = state.position_count == 0
         system_ids = list(state.system_ids) if needs_system_prefill else []
@@ -2624,6 +2742,7 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             "reply_id": request_data.reply_id,
             "reply_started": request_data.reply_started,
             "reply_forced": request_data.reply_forced,
+            "user_turn": request_data.user_turn,
             "speech_delay_frames": self.spec.speech_delay_frames,
             "reply_token_id": request_data.reply_token_id,
             "reply_text_delta": request_data.reply_text_delta,

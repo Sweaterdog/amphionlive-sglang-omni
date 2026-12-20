@@ -36,6 +36,14 @@ talker_max_llm_seq_len: 1024
 talker_release_dit_source_weights: true
 talker_enable_dit_compile: false
 
+# V4.3 duplex defaults; force_yield_after only fires when Silero confirms user talk-over.
+decode:
+  yield_threshold: 0.005
+  yield_speech_grace_frames: 3
+  force_reply_after: 1.6
+  force_result_after: 1.5
+  force_yield_after: 0.64
+
 stages:
   perception:
     process: amphionlive
