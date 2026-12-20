@@ -201,6 +201,25 @@ class AmphionLivePipelineConfig(PipelineConfig):
     lead_trim_ms: int = Field(default=DEFAULT_LEAD_TRIM_MS, ge=0)
     coalesce_ms: float = Field(default=DEFAULT_COALESCE_MS, ge=0.0, le=80.0)
     enable_cuda_graph: bool = True
+    single_process: bool = False
+    perception_storage_bf16: bool = False
+    perception_quant_mode: str | None = None
+    thinker_quant_mode: str | None = None
+    thinker_cpu_embeddings: bool = False
+    thinker_heads_dtype: str | None = None
+    thinker_max_total_tokens: int | None = Field(default=None, ge=256)
+    thinker_max_mamba_cache_size: int | None = Field(default=None, ge=1)
+    talker_llm_quant_mode: str | None = None
+    talker_dit_quant_mode: str | None = None
+    talker_cpu_embeddings: bool = False
+    talker_cpu_speaker_encoder: bool = False
+    talker_drop_vocoder_encoder: bool = False
+    talker_vocoder_decoder_dtype: str = "float32"
+    talker_max_patches: int = Field(default=500, ge=32)
+    talker_max_dit_patches: int = Field(default=128, ge=16)
+    talker_max_llm_seq_len: int = Field(default=2048, ge=256)
+    talker_release_dit_source_weights: bool = False
+    talker_enable_dit_compile: bool = True
     decode: AmphionLiveDecodeConfig = Field(default_factory=AmphionLiveDecodeConfig)
     entry_stage: str = PERCEPTION_STAGE
     placement: PlacementConfig = Field(
@@ -218,6 +237,9 @@ class AmphionLivePipelineConfig(PipelineConfig):
             )
         else:
             pass
+        if self.single_process:
+            for stage in self.stages:
+                stage.process = "amphionlive"
         return self
 
     def stage_factory_kwargs(self, stage_name: str) -> dict[str, JsonValue]:
@@ -226,6 +248,8 @@ class AmphionLivePipelineConfig(PipelineConfig):
                 "max_open_sessions": self.max_sessions,
                 "idle_pause": self.idle_pause,
                 "enable_cuda_graph": self.enable_cuda_graph,
+                "storage_bf16": self.perception_storage_bf16,
+                "quant_mode": self.perception_quant_mode,
             }
         elif stage_name == THINKER_STAGE:
             extra_slots = max(
@@ -251,10 +275,22 @@ class AmphionLivePipelineConfig(PipelineConfig):
                 server_args_overrides["quantization"] = self.quantization
             else:
                 pass
+            if self.thinker_max_total_tokens is not None:
+                server_args_overrides["max_total_tokens"] = (
+                    self.thinker_max_total_tokens
+                )
+            if self.thinker_max_mamba_cache_size is not None:
+                server_args_overrides["max_mamba_cache_size"] = (
+                    self.thinker_max_mamba_cache_size
+                )
             return {
                 "max_open_sessions": self.max_sessions,
                 "idle_pause": self.idle_pause,
                 "quantization": self.quantization,
+                "thinker_quant_mode": self.thinker_quant_mode,
+                "thinker_cpu_embeddings": self.thinker_cpu_embeddings,
+                "thinker_heads_dtype": self.thinker_heads_dtype,
+                "max_total_tokens": self.thinker_max_total_tokens,
                 "server_args_overrides": server_args_overrides,
             }
         elif stage_name == TALKER_STAGE:
@@ -267,6 +303,17 @@ class AmphionLivePipelineConfig(PipelineConfig):
                 "default_voice": self.default_voice,
                 "enable_cuda_graph": self.enable_cuda_graph,
                 "lead_trim_ms": self.lead_trim_ms,
+                "max_patches": self.talker_max_patches,
+                "max_dit_patches": self.talker_max_dit_patches,
+                "llm_quant_mode": self.talker_llm_quant_mode,
+                "cpu_embeddings": self.talker_cpu_embeddings,
+                "cpu_speaker_encoder": self.talker_cpu_speaker_encoder,
+                "drop_vocoder_encoder": self.talker_drop_vocoder_encoder,
+                "vocoder_decoder_dtype": self.talker_vocoder_decoder_dtype,
+                "max_llm_seq_len": self.talker_max_llm_seq_len,
+                "release_dit_source_weights": self.talker_release_dit_source_weights,
+                "enable_dit_compile": self.talker_enable_dit_compile,
+                "dit_quant_mode": self.talker_dit_quant_mode,
             }
         else:
             return dict(super().stage_factory_kwargs(stage_name))

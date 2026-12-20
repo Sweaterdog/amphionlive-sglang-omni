@@ -25,7 +25,65 @@ from sglang_omni.models.amphionlive.dots_native.llm import (
     select_bucket,
 )
 
+from sglang_omni.models.amphionlive.low_mem import (
+    GROUP_SIZE,
+    quantize_int4_asym,
+    quantize_int4_sym,
+    quantize_int6,
+    quantize_int8,
+    quantized_matmul,
+)
+
 DIT_HEAD_SLOTS = 16
+
+
+def pack_linear_weight(
+    weight: torch.Tensor, quant_mode: str | None
+) -> torch.Tensor | tuple[str, int, tuple[torch.Tensor, ...]]:
+    """Optionally quantize a detached 2D weight tensor for CUDA-graph-safe matmul."""
+    if not quant_mode or quant_mode == "bf16":
+        return weight
+    out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
+    if in_features < 64 or out_features < 128:
+        return weight
+    mode = str(quant_mode)
+    if mode in ("int4", "int4_sym", "int6") and in_features % GROUP_SIZE != 0:
+        mode = "int8"
+    w_bf16 = weight.to(dtype=torch.bfloat16)
+    if mode == "int8":
+        bufs: tuple[torch.Tensor, ...] = quantize_int8(w_bf16)
+    elif mode == "int6":
+        bufs = quantize_int6(w_bf16)
+    elif mode == "int4":
+        bufs = quantize_int4_asym(w_bf16)
+    elif mode == "int4_sym":
+        bufs = quantize_int4_sym(w_bf16)
+    else:
+        raise ValueError(f"Unsupported DiT/PatchEncoder quant_mode: {mode!r}")
+    return (mode, out_features, bufs)
+
+
+def weight_linear(
+    inputs: torch.Tensor,
+    weight: torch.Tensor | tuple[str, int, tuple[torch.Tensor, ...]],
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    if isinstance(weight, torch.Tensor):
+        return F.linear(inputs, weight, bias)
+    mode, out_features, bufs = weight
+    orig_shape = inputs.shape
+    orig_dtype = inputs.dtype
+    x2 = inputs.reshape(-1, orig_shape[-1])
+    if x2.dtype != torch.bfloat16:
+        x2 = x2.to(torch.bfloat16)
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    out = quantized_matmul(mode, x2, bufs, out_features)
+    if bias is not None:
+        out = out + bias.to(out.dtype)
+    if out.dtype != orig_dtype:
+        out = out.to(orig_dtype)
+    return out.reshape(*orig_shape[:-1], out_features)
 DIT_DEFAULT_LENGTH_BUCKETS = (64, 128, 256)
 ENCODER_DEFAULT_LENGTH_BUCKETS = (64, 128, 256, 512)
 
@@ -402,11 +460,13 @@ def apply_optional_rms_norm(
 
 def linear_padded(
     inputs: torch.Tensor,
-    weight: torch.Tensor,
+    weight: torch.Tensor | tuple[str, int, tuple[torch.Tensor, ...]],
     bias: torch.Tensor | None,
     padded_rows: int,
 ) -> torch.Tensor:
     """Compute F.linear with zero-padded row count for cuBLAS batch invariance."""
+    if not isinstance(weight, torch.Tensor):
+        return weight_linear(inputs, weight, bias)
     original_shape = inputs.shape
     flat = inputs.reshape(-1, original_shape[-1])
     total_rows = flat.shape[0]
@@ -420,7 +480,7 @@ def linear_padded(
 
 
 def compute_invariant_rows(
-    weight: torch.Tensor,
+    weight: torch.Tensor | tuple[str, int, tuple[torch.Tensor, ...]],
     bias: torch.Tensor | None,
     unit_rows: int,
     batch_rows: int,
@@ -429,7 +489,7 @@ def compute_invariant_rows(
 ) -> int:
     """Find smallest multiple of unit_rows >= unit_rows * batch_rows with batch-invariant bf16 GEMM."""
     base_rows = unit_rows * batch_rows
-    if weight.device.type != "cuda":
+    if not isinstance(weight, torch.Tensor) or weight.device.type != "cuda":
         return base_rows
     else:
         pass
@@ -494,7 +554,7 @@ def project_qkv_rope(
     """Fused QKV linear + optional Q/K RMSNorm + optional RoPE."""
     batch_size, seq_len, _ = hidden_states.shape
     qkv = (
-        F.linear(hidden_states, qkv_weight, qkv_bias)
+        weight_linear(hidden_states, qkv_weight, qkv_bias)
         .view(batch_size, seq_len, 3, num_heads, head_dim)
         .permute(2, 0, 3, 1, 4)
     )
@@ -549,7 +609,7 @@ def dit_post_attn(
     merged = attn_output.permute(0, 2, 1, 3).reshape(
         batch_size, seq_len, num_heads * head_dim
     )
-    hidden_states = hidden_states + mods[2].unsqueeze(1) * F.linear(
+    hidden_states = hidden_states + mods[2].unsqueeze(1) * weight_linear(
         merged, layer_tuple[4], layer_tuple[5]
     )
     norm_shape = (hidden_states.shape[-1],)
@@ -559,7 +619,7 @@ def dit_post_attn(
         mods[4],
     )
     ffn_hidden = F.gelu(
-        F.linear(normed_ffn, layer_tuple[6], layer_tuple[7]),
+        weight_linear(normed_ffn, layer_tuple[6], layer_tuple[7]),
         approximate="tanh",
     )
     ffn_out = linear_padded(ffn_hidden, layer_tuple[8], layer_tuple[9], padded_rows)
@@ -707,10 +767,10 @@ def enc_post_attn(
     merged = attn_output.permute(0, 2, 1, 3).reshape(
         batch_size, seq_len, num_heads * head_dim
     )
-    hidden_states = hidden_states + F.linear(merged, layer_tuple[5], layer_tuple[6])
+    hidden_states = hidden_states + weight_linear(merged, layer_tuple[5], layer_tuple[6])
     norm_shape = (hidden_states.shape[-1],)
     ffn_normed = F.rms_norm(hidden_states, norm_shape, layer_tuple[7])
-    ffn_hidden = F.silu(F.linear(ffn_normed, layer_tuple[8], layer_tuple[9]))
+    ffn_hidden = F.silu(weight_linear(ffn_normed, layer_tuple[8], layer_tuple[9]))
     return hidden_states + linear_padded(
         ffn_hidden, layer_tuple[10], layer_tuple[11], padded_rows
     )
@@ -812,12 +872,16 @@ class BatchedDiT:
         guidance_scale: float = 1.2,
         enable_cuda_graph: bool = True,
         enable_compile: bool = True,
+        quant_mode: str | None = None,
     ) -> None:
         if ode_steps < 1:
             raise ValueError(f"ode_steps must be >= 1, got {ode_steps}")
         else:
             pass
-        self.dit_model = dit_model
+        self.quant_mode = None if quant_mode in (None, "bf16") else str(quant_mode)
+        self.dit_model: DiTModel | None = dit_model
+        self.time_embedder = dit_model.time_embedder
+        self.rotary = dit_model.blocks[0].attn.rotary
         self.coordinate_proj = coordinate_proj
         self.hidden_patch_size = 1
         self.latent_patch_size = int(latent_patch_size)
@@ -856,13 +920,15 @@ class BatchedDiT:
 
         adaln_linears = [block.adaLN_modulation[1] for block in dit_model.blocks]
         adaln_linears.append(dit_model.output_layer.adaLN_modulation[1])
-        self.fused_adaln_weight = torch.cat(
+        fused_adaln_raw = torch.cat(
             [linear.weight.detach() for linear in adaln_linears], dim=0
         )
+        self.modulation_dim = int(fused_adaln_raw.shape[0])
+        self.fused_adaln_weight = pack_linear_weight(fused_adaln_raw, self.quant_mode)
+        del fused_adaln_raw
         self.fused_adaln_bias = torch.cat(
             [linear.bias.detach() for linear in adaln_linears], dim=0
         )
-        self.modulation_dim = int(self.fused_adaln_weight.shape[0])
         self.row_modulations = torch.zeros(
             self.ode_steps,
             self.max_rows,
@@ -919,23 +985,29 @@ class BatchedDiT:
             qkv_weight, qkv_bias = block.attn.fused_qkv_weights()
             self.layer_weights.append(
                 DiTLayerWeights(
-                    qkv_weight=qkv_weight,
+                    qkv_weight=pack_linear_weight(qkv_weight, self.quant_mode),
                     qkv_bias=qkv_bias,
                     q_norm_weight=extract_rms_norm_weight(block.attn.q_norm),
                     k_norm_weight=extract_rms_norm_weight(block.attn.k_norm),
-                    o_weight=block.attn.o_proj.weight.detach(),
+                    o_weight=pack_linear_weight(
+                        block.attn.o_proj.weight.detach(), self.quant_mode
+                    ),
                     o_bias=(
                         block.attn.o_proj.bias.detach()
                         if block.attn.o_proj.bias is not None
                         else None
                     ),
-                    fc1_weight=block.ffn.fc1.weight.detach(),
+                    fc1_weight=pack_linear_weight(
+                        block.ffn.fc1.weight.detach(), self.quant_mode
+                    ),
                     fc1_bias=(
                         block.ffn.fc1.bias.detach()
                         if block.ffn.fc1.bias is not None
                         else None
                     ),
-                    fc2_weight=block.ffn.fc2.weight.detach(),
+                    fc2_weight=pack_linear_weight(
+                        block.ffn.fc2.weight.detach(), self.quant_mode
+                    ),
                     fc2_bias=(
                         block.ffn.fc2.bias.detach()
                         if block.ffn.fc2.bias is not None
@@ -986,6 +1058,11 @@ class BatchedDiT:
         ] = {}
         self.graph_pool: tuple[int, int] | None = None
 
+    def release_source_weights(self) -> None:
+        """Drop duplicate un-fused DiT weights (q/k/v, adaLN) retained by dit_model."""
+        self.dit_model = None
+        self.coordinate_proj = None  # type: ignore[assignment]
+
     def resolve_fc2_rows(self, batch_bucket: int) -> int:
         cached = self.fc2_padded_rows.get(batch_bucket)
         if cached is None:
@@ -1033,8 +1110,8 @@ class BatchedDiT:
         branch_grid = (
             branches[None].expand(self.ode_steps, 2, -1).reshape(self.ode_steps * 2, -1)
         )
-        combined = self.dit_model.time_embedder(timestep_grid) + branch_grid
-        modulations = F.linear(
+        combined = self.time_embedder(timestep_grid) + branch_grid
+        modulations = weight_linear(
             F.silu(combined), self.fused_adaln_weight, self.fused_adaln_bias
         ).reshape(self.ode_steps, 2, self.modulation_dim)
         self.modulation_cache[cache_key] = modulations
@@ -1355,10 +1432,9 @@ class BatchedDiT:
         )
         prefix_branches = torch.cat([prefix_cond, prefix_uncond], dim=0)
 
-        first_attn = self.dit_model.blocks[0].attn
-        assert first_attn.rotary is not None
+        assert self.rotary is not None
         positions = torch.arange(total_length, dtype=torch.float32, device=self.device)
-        rotary_angles = first_attn.rotary(positions)
+        rotary_angles = self.rotary(positions)
         cos = rotary_angles.cos()[None, None, :, :]
         sin = rotary_angles.sin()[None, None, :, :]
 
@@ -1402,7 +1478,7 @@ class BatchedDiT:
                     scale_a,
                 )
                 qkv = (
-                    F.linear(normed_attn, weights.qkv_weight, weights.qkv_bias)
+                    weight_linear(normed_attn, weights.qkv_weight, weights.qkv_bias)
                     .view(2, total_length, 3, self.num_heads, self.head_dim)
                     .permute(2, 0, 3, 1, 4)
                 )
@@ -1418,7 +1494,7 @@ class BatchedDiT:
                 attn_output = F.scaled_dot_product_attention(
                     query, key, value, attn_mask=attn_mask_4d
                 )
-                attn_projected = F.linear(
+                attn_projected = weight_linear(
                     attn_output.permute(0, 2, 1, 3).reshape(
                         2, total_length, self.hidden_size
                     ),
@@ -1431,9 +1507,9 @@ class BatchedDiT:
                     shift_f,
                     scale_f,
                 )
-                ffn_output = F.linear(
+                ffn_output = weight_linear(
                     F.gelu(
-                        F.linear(normed_ffn, weights.fc1_weight, weights.fc1_bias),
+                        weight_linear(normed_ffn, weights.fc1_weight, weights.fc1_bias),
                         approximate="tanh",
                     ),
                     weights.fc2_weight,
@@ -1484,8 +1560,10 @@ class BatchedPatchEncoder:
         length_buckets: tuple[int, ...] = ENCODER_DEFAULT_LENGTH_BUCKETS,
         enable_cuda_graph: bool = True,
         enable_compile: bool = True,
+        quant_mode: str | None = None,
     ) -> None:
-        self.patch_encoder = patch_encoder
+        self.quant_mode = None if quant_mode in (None, "bf16") else str(quant_mode)
+        self.patch_encoder: PatchEncoderModel | None = patch_encoder
         layers = patch_encoder.encoder.layers
         first_attn = layers[0].attn
         self.num_heads = first_attn.num_heads
@@ -1571,22 +1649,28 @@ class BatchedPatchEncoder:
             self.layer_weights.append(
                 PatchEncoderLayerWeights(
                     attn_norm_weight=layer.attn_norm.weight.detach(),
-                    qkv_weight=qkv_weight,
+                    qkv_weight=pack_linear_weight(qkv_weight, self.quant_mode),
                     qkv_bias=qkv_bias,
-                    o_weight=layer.attn.o_proj.weight.detach(),
+                    o_weight=pack_linear_weight(
+                        layer.attn.o_proj.weight.detach(), self.quant_mode
+                    ),
                     o_bias=(
                         layer.attn.o_proj.bias.detach()
                         if layer.attn.o_proj.bias is not None
                         else None
                     ),
                     ffn_norm_weight=layer.ffn_norm.weight.detach(),
-                    fc1_weight=layer.ffn.fc1.weight.detach(),
+                    fc1_weight=pack_linear_weight(
+                        layer.ffn.fc1.weight.detach(), self.quant_mode
+                    ),
                     fc1_bias=(
                         layer.ffn.fc1.bias.detach()
                         if layer.ffn.fc1.bias is not None
                         else None
                     ),
-                    fc2_weight=layer.ffn.fc2.weight.detach(),
+                    fc2_weight=pack_linear_weight(
+                        layer.ffn.fc2.weight.detach(), self.quant_mode
+                    ),
                     fc2_bias=(
                         layer.ffn.fc2.bias.detach()
                         if layer.ffn.fc2.bias is not None
@@ -1641,6 +1725,10 @@ class BatchedPatchEncoder:
             tuple[int, int], tuple[torch.cuda.CUDAGraph, torch.Tensor]
         ] = {}
         self.graph_pool: tuple[int, int] | None = None
+
+    def release_source_weights(self) -> None:
+        """Drop duplicate un-fused PatchEncoder weights retained by patch_encoder."""
+        self.patch_encoder = None
 
     def resolve_fc2_rows(self, batch_bucket: int) -> int:
         cached = self.fc2_padded_rows.get(batch_bucket)

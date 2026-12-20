@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+# AmphionLive-1.0 9B (Qwen3.5 hybrid) tuned to stay strictly <= 12 GB (decimal) / 12 GiB (binary) VRAM.
+# Thinker 9B runs at INT6 group-64 across all linears + lm_head (KL=0.0091, 100.0% top-1 vs BF16!).
+# Perception linears INT8 + conv BF16 (FP32 math); Talker LLM INT4 + DiT/PatchEncoder INT8; FP32 vocoder, ode_steps=10.
+config_cls: AmphionLive9BPipelineConfig
+name: amphionlive-1.0-9b-12gb
+model_path: /home/sweaterdog/scribe-build/.toolchain/d2/amphion/bundles/amphionlive-9b
+max_sessions: 1
+single_process: true
+talker_backend: native_dots
+ode_steps: 10
+quantization: null
+idle_pause: false
+default_voice: serena
+output_sample_rate_hz: 48000
+lead_trim_ms: 160
+enable_cuda_graph: true
+
+perception_storage_bf16: true
+perception_quant_mode: int8
+thinker_quant_mode: int6
+thinker_cpu_embeddings: true
+thinker_heads_dtype: bfloat16
+# 25 tok/s full-duplex stream -> 8192 tokens = ~5.4 min continuous call.
+thinker_max_total_tokens: 8192
+thinker_max_mamba_cache_size: 2
+talker_llm_quant_mode: int4
+talker_dit_quant_mode: int8
+talker_cpu_embeddings: true
+talker_cpu_speaker_encoder: true
+talker_drop_vocoder_encoder: true
+talker_vocoder_decoder_dtype: float32
+talker_max_patches: 256
+talker_max_dit_patches: 64
+talker_max_llm_seq_len: 1024
+talker_release_dit_source_weights: true
+talker_enable_dit_compile: false
+
+stages:
+  perception:
+    process: amphionlive
+    gpu: 0
+    gpu_memory_fraction: 0.15
+  thinker:
+    process: amphionlive
+    gpu: 0
+    gpu_memory_fraction: 0.48
+    engine:
+      enable_torch_compile: false
+  talker:
+    process: amphionlive
+    gpu: 0
+    gpu_memory_fraction: 0.30

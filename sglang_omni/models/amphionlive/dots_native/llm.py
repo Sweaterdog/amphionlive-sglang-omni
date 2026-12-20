@@ -213,12 +213,14 @@ class BatchedDotsLlm:
         max_sequence_length: int = 2048,
         length_buckets: tuple[int, ...] = DEFAULT_LENGTH_BUCKETS,
         enable_cuda_graph: bool = True,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
     ) -> None:
         self.model = model
         config = model.config
-        embedding_weight = model.embed_tokens.weight
-        self.device = embedding_weight.device
-        self.dtype = embedding_weight.dtype
+        norm_weight = model.norm.weight
+        self.device = norm_weight.device if device is None else torch.device(device)
+        self.dtype = norm_weight.dtype if dtype is None else dtype
         self.max_rows = int(max_rows)
         self.total_rows = self.max_rows + 1
         self.scratch_row = self.total_rows - 1

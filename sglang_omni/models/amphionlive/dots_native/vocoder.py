@@ -740,6 +740,17 @@ class AudioVaeModel(nn.Module):
         decoder_dtype = self.decoder.conv_pre.weight.dtype
         return hidden.permute(0, 2, 1).to(dtype=decoder_dtype), next_state
 
+    def drop_audio_encoder(self) -> int:
+        """Release encoder-only submodules after initial silence patches are computed."""
+        freed_bytes = 0
+        for attr in ("audio_encoder", "enc_mi_layer", "pre_proj"):
+            sub = getattr(self, attr, None)
+            if isinstance(sub, nn.Module):
+                for t in list(sub.parameters()) + list(sub.buffers()):
+                    freed_bytes += int(t.numel() * t.element_size())
+                setattr(self, attr, None)
+        return freed_bytes
+
     def init_lstm_state(self, batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
         lstm_module = self.dec_mi_layer[1]
         assert isinstance(lstm_module, ResidualLstm)
@@ -786,12 +797,17 @@ def load_audio_vae(
     vocoder_config: DotsVocoderConfig,
     vocoder_weights_path: Path,
     device: torch.device,
+    *,
+    decoder_dtype: torch.dtype = torch.float32,
 ) -> AudioVaeModel:
     model = AudioVaeModel(vocoder_config)
     raw_state = load_file(str(vocoder_weights_path), device="cpu")
     folded_state = fold_weight_norm_state_dict(raw_state)
     model.load_state_dict(folded_state, strict=True)
-    return model.to(device=device, dtype=torch.float32).eval()
+    model = model.to(device=device, dtype=torch.float32).eval()
+    if decoder_dtype != torch.float32:
+        model.decoder.to(dtype=decoder_dtype)
+    return model
 
 
 @torch.inference_mode()

@@ -370,6 +370,15 @@ class NativeDotsTalkerBackend:
         reply_gap_ms: int = DEFAULT_REPLY_GAP_MS,
         max_patches: int = DEFAULT_MAX_PATCHES,
         max_dit_patches: int = DEFAULT_MAX_DIT_PATCHES,
+        llm_quant_mode: str | None = None,
+        cpu_embeddings: bool = False,
+        cpu_speaker_encoder: bool = False,
+        drop_vocoder_encoder: bool = False,
+        vocoder_decoder_dtype: torch.dtype = torch.float32,
+        max_llm_seq_len: int = 2048,
+        release_dit_source_weights: bool = False,
+        enable_dit_compile: bool = True,
+        dit_quant_mode: str | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.dtype = dtype if self.device.type == "cuda" else torch.float32
@@ -434,29 +443,102 @@ class NativeDotsTalkerBackend:
             projections=self.projections,
             patch_encoder=self.patch_encoder_model,
             dit_model=self.dit_model,
-            device=self.device,
+            device=(
+                torch.device("cpu")
+                if (llm_quant_mode and llm_quant_mode != "bf16") or cpu_embeddings
+                else self.device
+            ),
             dtype=self.dtype,
         )
+        if llm_quant_mode and llm_quant_mode != "bf16":
+            from sglang_omni.models.amphionlive.low_mem import (
+                format_mib,
+                module_bytes,
+                quantize_linear_tree,
+            )
+
+            counts = quantize_linear_tree(
+                self.llm_model,
+                llm_quant_mode,
+                device=self.device,
+            )
+            self.llm_model.to(device=self.device, dtype=self.dtype)
+            logger.info(
+                f"Quantized Talker LLM ({llm_quant_mode}): {counts}, "
+                f"GPU weights={format_mib(module_bytes(self.llm_model))}"
+            )
+        elif cpu_embeddings:
+            self.llm_model.to(device=self.device, dtype=self.dtype)
+        if cpu_embeddings:
+            from sglang_omni.models.amphionlive.low_mem import (
+                CpuBackedEmbedding,
+                format_mib,
+            )
+
+            cpu_embed = CpuBackedEmbedding(
+                self.llm_model.embed_tokens,
+                output_device=self.device,
+                output_dtype=self.dtype,
+            )
+            self.llm_model.embed_tokens = cpu_embed  # type: ignore[assignment]
+            logger.info(
+                f"Moved Talker embed_tokens to CPU: saved {format_mib(cpu_embed.offload_bytes())}"
+            )
+        if (llm_quant_mode and llm_quant_mode != "bf16") or cpu_embeddings:
+            self.projections.to(device=self.device, dtype=self.dtype)
+            self.patch_encoder_model.to(device=self.device, dtype=self.dtype)
+            self.dit_model.to(device=self.device, dtype=self.dtype)
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
 
         self.global_mean, self.global_std = load_latent_stats(
             bundle.latent_stats_path, device=self.device
         )
-        self.vocoder_model = load_audio_vae(
-            self.config.vocoder, bundle.vocoder_weights_path, device=self.device
+        vocoder_load_device = (
+            torch.device("cpu") if drop_vocoder_encoder else self.device
         )
+        self.vocoder_model = load_audio_vae(
+            self.config.vocoder,
+            bundle.vocoder_weights_path,
+            device=vocoder_load_device,
+            decoder_dtype=vocoder_decoder_dtype,
+        )
+        speaker_device = torch.device("cpu") if cpu_speaker_encoder else self.device
         self.speaker_encoder = load_speaker_encoder(
             bundle.speaker_weights_path,
             sample_rate=self.config.vocoder.sample_rate,
             embedding_size=self.config.campplus_embedding_size,
             max_audio_seconds=self.config.xvec_max_audio_seconds,
-            device=self.device,
+            device=speaker_device,
         )
+
+        self.initial_silence_patches = tuple(
+            patch.to(device=self.device)
+            for patch in compute_initial_silence_patches(
+                self.vocoder_model,
+                self.global_mean,
+                self.global_std,
+                self.config.patch_size,
+                initial_silence_patches,
+            )
+        )
+        if drop_vocoder_encoder:
+            freed_enc = self.vocoder_model.drop_audio_encoder()
+            self.vocoder_model.to(device=self.device)
+            if vocoder_decoder_dtype != torch.float32:
+                self.vocoder_model.decoder.to(dtype=vocoder_decoder_dtype)
+            logger.info(
+                f"Dropped unused vocoder audio_encoder: saved {freed_enc / (1024**2):.1f} MiB"
+            )
 
         max_rows = max(1, int(max_open_sessions))
         self.batched_llm = BatchedDotsLlm(
             self.llm_model,
             max_rows=max_rows,
+            max_sequence_length=max_llm_seq_len,
             enable_cuda_graph=enable_cuda_graph,
+            device=self.device,
+            dtype=self.dtype,
         )
         self.batched_dit = BatchedDiT(
             self.dit_model,
@@ -467,13 +549,28 @@ class NativeDotsTalkerBackend:
             ode_steps=self.ode_steps,
             guidance_scale=self.guidance_scale,
             enable_cuda_graph=enable_cuda_graph,
+            enable_compile=enable_dit_compile,
+            quant_mode=dit_quant_mode,
         )
         self.batched_patch_encoder = BatchedPatchEncoder(
             self.patch_encoder_model,
             max_rows=max_rows,
             max_patches=self.max_patches,
             enable_cuda_graph=enable_cuda_graph,
+            enable_compile=enable_dit_compile,
+            quant_mode=dit_quant_mode,
         )
+        if dit_quant_mode and dit_quant_mode != "bf16":
+            logger.info(
+                f"Quantized Talker DiT + PatchEncoder ({dit_quant_mode})"
+            )
+        if release_dit_source_weights:
+            self.batched_dit.release_source_weights()
+            self.batched_patch_encoder.patch_encoder = None
+            self.dit_model = None  # type: ignore[assignment]
+            self.patch_encoder_model = None  # type: ignore[assignment]
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
         self.batch_vocoder = BatchVocoder(
             self.vocoder_model, enable_cuda_graph=enable_cuda_graph
         )
@@ -483,13 +580,6 @@ class NativeDotsTalkerBackend:
             voices_dir=bundle.voices_dir,
             device=self.device,
             dtype=self.dtype,
-        )
-        self.initial_silence_patches = compute_initial_silence_patches(
-            self.vocoder_model,
-            self.global_mean,
-            self.global_std,
-            self.config.patch_size,
-            initial_silence_patches,
         )
         self.sessions: dict[str, DotsSessionState] = {}
         self.noise_generator: torch.Generator | None = None
@@ -2584,6 +2674,17 @@ def create_talker_scheduler(
     run_ahead_ms: int = DEFAULT_RUN_AHEAD_MS,
     reply_overlap: Literal["queue", "cut"] = "cut",
     warmup_on_start: bool = True,
+    max_patches: int = DEFAULT_MAX_PATCHES,
+    max_dit_patches: int = DEFAULT_MAX_DIT_PATCHES,
+    llm_quant_mode: str | None = None,
+    cpu_embeddings: bool = False,
+    cpu_speaker_encoder: bool = False,
+    drop_vocoder_encoder: bool = False,
+    vocoder_decoder_dtype: str = "float32",
+    max_llm_seq_len: int = 2048,
+    release_dit_source_weights: bool = False,
+    enable_dit_compile: bool = True,
+    dit_quant_mode: str | None = None,
 ) -> SessionScheduler:
     """Create the Stage 2 SessionScheduler for AmphionLive Talker."""
     concrete_device = resolve_concrete_device(device, gpu_id)
@@ -2592,6 +2693,7 @@ def create_talker_scheduler(
         resolved_dtype = torch.bfloat16
     else:
         pass
+    resolved_vocoder_dtype = resolve_dtype(vocoder_decoder_dtype) or torch.float32
     if talker_backend == "native_dots":
         native_backend = NativeDotsTalkerBackend(
             model_path=model_path,
@@ -2604,6 +2706,17 @@ def create_talker_scheduler(
             enable_cuda_graph=enable_cuda_graph,
             lead_trim_ms=lead_trim_ms,
             reply_overlap=reply_overlap,
+            max_patches=max_patches,
+            max_dit_patches=max_dit_patches,
+            llm_quant_mode=llm_quant_mode,
+            cpu_embeddings=cpu_embeddings,
+            cpu_speaker_encoder=cpu_speaker_encoder,
+            drop_vocoder_encoder=drop_vocoder_encoder,
+            vocoder_decoder_dtype=resolved_vocoder_dtype,
+            max_llm_seq_len=max_llm_seq_len,
+            release_dit_source_weights=release_dit_source_weights,
+            enable_dit_compile=enable_dit_compile,
+            dit_quant_mode=dit_quant_mode,
         )
         if async_synthesis:
             async_backend = AsyncTalkerBackend(

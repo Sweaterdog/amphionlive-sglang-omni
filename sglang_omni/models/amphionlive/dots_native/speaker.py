@@ -724,12 +724,13 @@ class VoiceConditioningCache:
 
     @torch.inference_mode()
     def condition_from_waveform_16k(self, waveform_16k: torch.Tensor) -> torch.Tensor:
+        encoder_device = next(self.speaker_encoder.parameters()).device
         waveform_48k = high_quality_resample(
             waveform_16k.unsqueeze(0).float(),
             SPEAKER_SAMPLE_RATE_HZ,
             DOTS_SAMPLE_RATE_HZ,
-        ).to(self.device)
-        speaker_embedding = self.speaker_encoder(waveform_48k)
+        ).to(encoder_device)
+        speaker_embedding = self.speaker_encoder(waveform_48k).to(self.device)
         with torch.autocast(
             device_type=self.device.type,
             dtype=self.dtype,

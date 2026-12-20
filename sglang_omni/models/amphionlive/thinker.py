@@ -243,24 +243,58 @@ class AmphionLiveQwen35ForCausalLM(Qwen3_5ForCausalLM):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
+        if quant_config is None:
+            from sglang_omni.models.amphionlive.low_mem_sglang import (
+                LowMemQuantConfig,
+                get_active_thinker_low_mem_spec,
+            )
+
+            lm_spec = get_active_thinker_low_mem_spec()
+            if lm_spec is not None:
+                quant_config = LowMemQuantConfig(
+                    quant_mode=lm_spec.get("quant_mode"),
+                    cpu_embeddings=bool(lm_spec.get("cpu_embeddings", False)),
+                    target_device=lm_spec.get("target_device"),
+                )
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
+        if getattr(quant_config, "cpu_embeddings", False) and hasattr(self, "model"):
+            embed = getattr(self.model, "embed_tokens", None)
+            if embed is not None:
+                from sglang_omni.models.amphionlive.low_mem_sglang import (
+                    install_cpu_embedding,
+                )
+
+                install_cpu_embedding(embed)
+                quant_config.counts["cpu_embed"] += 1  # type: ignore[union-attr]
         self.pending_decode_embeds: torch.Tensor | None = None
         self.decode_embeds_buffer: torch.Tensor | None = None
 
+    def backbone_device_dtype(self) -> tuple[torch.device, torch.dtype]:
+        """Return the GPU device and activation dtype even when embed_tokens is on CPU."""
+        norm = getattr(getattr(self, "model", None), "norm", None)
+        if norm is not None and hasattr(norm, "weight") and norm.weight.numel() > 0:
+            return norm.weight.device, norm.weight.dtype
+        embed_weight = self.get_input_embeddings().weight
+        return embed_weight.device, embed_weight.dtype
+
     def ensure_decode_embeds_buffer(self, max_batch_size: int) -> torch.Tensor:
         """Allocate or reuse the static GPU decode embedding buffer for CUDA graphs."""
-        embed_weight = self.get_input_embeddings().weight
+        device, dtype = self.backbone_device_dtype()
+        if hasattr(self, "config") and hasattr(self.config, "hidden_size"):
+            hidden_size = int(self.config.hidden_size)
+        else:
+            hidden_size = int(self.get_input_embeddings().weight.shape[1])
         target_slots = max(1, int(max_batch_size))
         if (
             self.decode_embeds_buffer is None
             or self.decode_embeds_buffer.shape[0] < target_slots
-            or self.decode_embeds_buffer.device != embed_weight.device
-            or self.decode_embeds_buffer.dtype != embed_weight.dtype
+            or self.decode_embeds_buffer.device != device
+            or self.decode_embeds_buffer.dtype != dtype
         ):
             self.decode_embeds_buffer = torch.zeros(
-                (target_slots, int(embed_weight.shape[1])),
-                dtype=embed_weight.dtype,
-                device=embed_weight.device,
+                (target_slots, hidden_size),
+                dtype=dtype,
+                device=device,
             )
         else:
             pass
@@ -352,6 +386,14 @@ class AmphionLiveQwen35ForCausalLM(Qwen3_5ForCausalLM):
                 self.ensure_decode_embeds_buffer(HYBRID_DECODE_GRAPH_BUFFER_SLOTS)
             else:
                 pass
+            quant_cfg = getattr(self, "quant_config", None)
+            if quant_cfg is not None and hasattr(quant_cfg, "summary"):
+                from sglang_omni.models.amphionlive.low_mem_sglang import (
+                    log_model_memory_summary,
+                )
+
+                logger.info(f"Low-mem Thinker config: {quant_cfg.summary()}")
+                log_model_memory_summary(self, "Thinker")
             return loaded_params
 
 
@@ -915,6 +957,8 @@ def materialize_prefill_fusion_batch(
     heads: DuplexHeads,
     pad_token_id: int,
     fusion_history_len: int,
+    device: torch.device | None = None,
+    embed_dtype: torch.dtype | None = None,
 ) -> None:
     """Materialize deferred audio_proj and UserChannelFusion rows as one batch across sessions."""
     pending_units = [
@@ -927,8 +971,14 @@ def materialize_prefill_fusion_batch(
         return
     else:
         pass
-    device = embed_layer.weight.device
-    embed_dtype = embed_layer.weight.dtype
+    if device is None:
+        device = (
+            embed_layer.weight.device
+            if embed_layer.weight.numel() > 0
+            else heads.audio_proj.norm.weight.device
+        )
+    if embed_dtype is None:
+        embed_dtype = embed_layer.weight.dtype
     prefix_blocks_per_unit: list[list[torch.Tensor]] = [[] for _ in pending_units]
     with torch.autocast(
         device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
@@ -1205,12 +1255,20 @@ class AmphionLiveThinkerRunner(ModelRunner):
             extract_unit_request_data(scheduler_request)
             for scheduler_request in requests
         ]
+        backbone = self.backbone_model()
+        if hasattr(backbone, "backbone_device_dtype"):
+            device, embed_dtype = backbone.backbone_device_dtype()
+        else:
+            device = self.embedding_layer().weight.device
+            embed_dtype = self.embedding_layer().weight.dtype
         materialize_prefill_fusion_batch(
             units,
             embed_layer=self.embedding_layer(),
             heads=self.heads,
             pad_token_id=self.spec.pad_token_id,
             fusion_history_len=self.fusion_history_len,
+            device=device,
+            embed_dtype=embed_dtype,
         )
         fusion_suffixes: list[torch.Tensor] = []
         for request_index, unit_data in enumerate(units):
@@ -1340,8 +1398,12 @@ class AmphionLiveThinkerRunner(ModelRunner):
         else:
             pass
         embed_layer = self.embedding_layer()
-        device = embed_layer.weight.device
-        embed_dtype = embed_layer.weight.dtype
+        backbone = self.backbone_model()
+        if hasattr(backbone, "backbone_device_dtype"):
+            device, embed_dtype = backbone.backbone_device_dtype()
+        else:
+            device = embed_layer.weight.device
+            embed_dtype = embed_layer.weight.dtype
         units = [
             extract_unit_request_data(scheduler_request)
             for scheduler_request in requests
@@ -2630,6 +2692,10 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
         max_open_sessions: int = 8,
         idle_pause: bool = False,
         quantization: str | None = None,
+        thinker_quant_mode: str | None = None,
+        thinker_cpu_embeddings: bool = False,
+        thinker_heads_dtype: str | None = None,
+        max_total_tokens: int | None = None,
         enable_prefill_cuda_graph: bool = True,
         prefill_coalesce_wait_ms: float = DEFAULT_PREFILL_COALESCE_WAIT_MS,
     ) -> None:
@@ -2637,6 +2703,10 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
         self.max_open_sessions = max(1, int(max_open_sessions))
         self.idle_pause = bool(idle_pause)
         self.quantization = quantization
+        self.thinker_quant_mode = thinker_quant_mode
+        self.thinker_cpu_embeddings = bool(thinker_cpu_embeddings)
+        self.thinker_heads_dtype = thinker_heads_dtype
+        self.max_total_tokens = max_total_tokens
         self.enable_prefill_cuda_graph = bool(enable_prefill_cuda_graph)
         self.prefill_coalesce_wait_ms = max(0.0, float(prefill_coalesce_wait_ms))
         if spec.is_hybrid_backbone:
@@ -2647,7 +2717,11 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
     def generation_defaults(
         self, *, dtype: str
     ) -> dict[str, str | int | float | bool | list[int]]:
-        kv_token_budget = max(self.context_length, self.max_open_sessions * 4096)
+        kv_token_budget = (
+            int(self.max_total_tokens)
+            if self.max_total_tokens is not None
+            else max(self.context_length, self.max_open_sessions * 4096)
+        )
         use_hybrid_decode_graph = (
             self.enable_prefill_cuda_graph and self.spec.is_hybrid_backbone
         )
@@ -2726,8 +2800,16 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
             )
         else:
             pass
-        device = model.get_input_embeddings().weight.device
-        self.heads = DuplexHeads.from_spec(self.spec, device=device)
+        if hasattr(model, "backbone_device_dtype"):
+            device, _ = model.backbone_device_dtype()
+        else:
+            device = model.get_input_embeddings().weight.device
+        heads_dtype = None
+        if self.thinker_heads_dtype:
+            from sglang_omni.models.weight_loader import resolve_dtype
+
+            heads_dtype = resolve_dtype(self.thinker_heads_dtype)
+        self.heads = DuplexHeads.from_spec(self.spec, device=device, dtype=heads_dtype)
         self.adapter = AmphionLiveThinkerAdapter(
             model,
             self.heads,
@@ -2792,29 +2874,50 @@ def create_thinker_scheduler(
     max_open_sessions: int = 8,
     idle_pause: bool = False,
     quantization: str | None = None,
+    thinker_quant_mode: str | None = None,
+    thinker_cpu_embeddings: bool = False,
+    thinker_heads_dtype: str | None = None,
+    max_total_tokens: int | None = None,
     enable_prefill_cuda_graph: bool = True,
     prefill_coalesce_wait_ms: float = DEFAULT_PREFILL_COALESCE_WAIT_MS,
     server_args_overrides: dict[str, EngineOverrideValue] | None = None,
     total_gpu_memory_fraction: float | None = None,
 ) -> OmniScheduler:
     """Create the SGLang-Omni Stage 1 Thinker scheduler for an exported AmphionLive model."""
+    from sglang_omni.models.amphionlive.low_mem_sglang import thinker_low_mem_scope
+    from sglang_omni.utils.device import resolve_concrete_device
+
     spec = AmphionLiveSpec.from_model_dir(model_path)
     builder = AmphionLiveThinkerEngineBuilder(
         spec,
         max_open_sessions=max_open_sessions,
         idle_pause=idle_pause,
         quantization=quantization,
+        thinker_quant_mode=thinker_quant_mode,
+        thinker_cpu_embeddings=thinker_cpu_embeddings,
+        thinker_heads_dtype=thinker_heads_dtype,
+        max_total_tokens=max_total_tokens,
         enable_prefill_cuda_graph=enable_prefill_cuda_graph,
         prefill_coalesce_wait_ms=prefill_coalesce_wait_ms,
     )
-    return builder.build(
-        model_path,
-        dtype=dtype,
-        device=device,
-        gpu_id=gpu_id,
-        server_args_overrides=server_args_overrides,
-        total_gpu_memory_fraction=total_gpu_memory_fraction,
+    target_device = (
+        resolve_concrete_device(device, gpu_id)
+        if (device is not None or gpu_id is not None)
+        else None
     )
+    with thinker_low_mem_scope(
+        quant_mode=thinker_quant_mode,
+        cpu_embeddings=thinker_cpu_embeddings,
+        target_device=target_device,
+    ):
+        return builder.build(
+            model_path,
+            dtype=dtype,
+            device=device,
+            gpu_id=gpu_id,
+            server_args_overrides=server_args_overrides,
+            total_gpu_memory_fraction=total_gpu_memory_fraction,
+        )
 
 
 __all__ = [

@@ -734,6 +734,7 @@ class DuplexHeads(nn.Module):
         spec: AmphionLiveSpec,
         *,
         device: torch.device | str = "cpu",
+        dtype: torch.dtype | None = None,
         weights_path: Path | None = None,
     ) -> DuplexHeads:
         """Instantiate DuplexHeads from AmphionLiveSpec and load duplex_heads.safetensors."""
@@ -756,7 +757,10 @@ class DuplexHeads(nn.Module):
         )
         state_dict = load_file(str(resolved_weights), device="cpu")
         module.load_state_dict(state_dict, strict=True)
-        module.to(device=device)
+        if dtype is not None:
+            module.to(device=device, dtype=dtype)
+        else:
+            module.to(device=device)
         module.eval()
         return module
 

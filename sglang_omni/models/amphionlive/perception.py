@@ -155,7 +155,12 @@ class EncoderPoolLayout:
     device: torch.device
 
     @classmethod
-    def from_encoder(cls, encoder: NemotronAsrStreamingEncoder) -> EncoderPoolLayout:
+    def from_encoder(
+        cls,
+        encoder: NemotronAsrStreamingEncoder,
+        *,
+        cache_dtype: torch.dtype | None = None,
+    ) -> EncoderPoolLayout:
         encoder_config = encoder.config
         model_parameter = next(encoder.parameters())
         history_frames = encoder_config.sliding_window - 1
@@ -188,7 +193,7 @@ class EncoderPoolLayout:
                 encoder_config.hidden_size // encoder_config.num_attention_heads,
             ),
             convolution_shapes=convolution_shapes,
-            dtype=model_parameter.dtype,
+            dtype=model_parameter.dtype if cache_dtype is None else cache_dtype,
             device=model_parameter.device,
         )
 
@@ -782,6 +787,8 @@ def load_nemotron_encoder(
     *,
     device: torch.device,
     dtype: torch.dtype,
+    storage_bf16: bool = False,
+    quant_mode: str | None = None,
 ) -> NemotronAsrStreamingEncoder:
     """Load only the pure-PyTorch FastConformer encoder from an exported encoder directory."""
     resolved_dir = str(Path(encoder_dir).resolve())
@@ -792,8 +799,30 @@ def load_nemotron_encoder(
         dtype=dtype,
         local_files_only=True,
     )
-    encoder = full_model.encoder.to(device=device, dtype=dtype).eval()
+    encoder = full_model.encoder.eval()
     encoder.requires_grad_(False)
+    if quant_mode and quant_mode != "bf16":
+        from sglang_omni.models.amphionlive.low_mem import (
+            module_bytes,
+            quantize_linear_tree,
+        )
+
+        counts = quantize_linear_tree(
+            encoder, quant_mode, device=device, skip_names=("pre_encode",)
+        )
+        logger.info(
+            f"Quantized Nemotron encoder linears ({quant_mode}): {counts}, "
+            f"quantized GPU bytes={module_bytes(encoder) / (1024**2):.1f} MiB"
+        )
+    if storage_bf16 and dtype == torch.float32:
+        from sglang_omni.models.amphionlive.low_mem import store_bf16_upcast
+
+        saved_bytes = store_bf16_upcast(encoder, skip=("pre_encode",))
+        logger.info(
+            "Nemotron encoder weights stored BF16 (pre_encode and math FP32): "
+            f"saved {saved_bytes / (1024**3):.3f} GiB"
+        )
+    encoder = encoder.to(device=device)
     return encoder
 
 
@@ -812,11 +841,14 @@ class PerceptionHooks(BatchedSessionHooks):
         idle_pause: bool,
         enable_cuda_graph: bool,
         use_silero_vad: bool,
+        compute_dtype: torch.dtype | None = None,
     ) -> None:
         self.encoder: NemotronAsrStreamingEncoder = encoder.eval()
         self.mel_extractor: StreamingMelExtractor = mel_extractor
         self.device: torch.device = next(encoder.parameters()).device
-        self.dtype: torch.dtype = next(encoder.parameters()).dtype
+        self.dtype: torch.dtype = (
+            next(encoder.parameters()).dtype if compute_dtype is None else compute_dtype
+        )
         self.subsampling_factor: int = int(encoder.config.subsampling_factor)
         self.num_lookahead_tokens: int = int(num_lookahead_tokens)
         self.chunk_encoder_frames: int = self.num_lookahead_tokens + 1
@@ -830,7 +862,9 @@ class PerceptionHooks(BatchedSessionHooks):
         self.default_idle_pause: bool = bool(idle_pause)
         self.max_open_sessions: int = int(max_open_sessions)
 
-        self.pool_layout: EncoderPoolLayout = EncoderPoolLayout.from_encoder(encoder)
+        self.pool_layout: EncoderPoolLayout = EncoderPoolLayout.from_encoder(
+            encoder, cache_dtype=self.dtype
+        )
         self.state_pool: AmphionLiveEncoderStatePool = AmphionLiveEncoderStatePool(
             self.pool_layout, capacity_slots=self.max_open_sessions + 1
         )
@@ -1318,6 +1352,8 @@ def create_perception_scheduler(
     idle_pause: bool = False,
     enable_cuda_graph: bool = True,
     use_silero_vad: bool = True,
+    storage_bf16: bool = False,
+    quant_mode: str | None = None,
 ) -> SessionScheduler:
     """Create the native Stage 0 Perception SessionScheduler for AmphionLive-1.0."""
     spec = AmphionLiveSpec.from_model_dir(model_path)
@@ -1338,6 +1374,8 @@ def create_perception_scheduler(
         spec.encoder_dir,
         device=concrete_device,
         dtype=resolved_dtype,
+        storage_bf16=storage_bf16,
+        quant_mode=quant_mode,
     )
     mel_extractor = StreamingMelExtractor(spec.encoder_dir, device=concrete_device)
     hooks = PerceptionHooks(
@@ -1350,6 +1388,7 @@ def create_perception_scheduler(
         idle_pause=idle_pause,
         enable_cuda_graph=enable_cuda_graph,
         use_silero_vad=use_silero_vad,
+        compute_dtype=resolved_dtype,
     )
     return SessionScheduler(
         hooks,
